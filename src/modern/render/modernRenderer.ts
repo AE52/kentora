@@ -51,6 +51,30 @@ import {
 } from './modernLighting';
 import type { IModernRenderer, ModernFollowedVehicle, ModernPreviewState } from './modernRenderTypes';
 import {
+  hasRoadCrossing,
+  isElevatedRoadCode,
+  roadCodeOnLayer,
+  roadElevCodeOnLayer,
+  roadElevLiftPx,
+  roadLayerOnAxis,
+  roadLayerLinkedNeighborCode,
+  roadMainLinkedNeighborCode,
+  roadStepLinked,
+  roadXAxis,
+  roadXElevCode,
+} from '../sim/roadElevation';
+import {
+  ELEVATED_CANVAS_PAD_TOP,
+  ROAD_MAX_LIFT_PX,
+  drawBridgeTrussEdge,
+  drawPierFoam,
+  neighborRoadLiftPx,
+  roadLevelTint,
+  terrainLiftPx,
+  vehicleRoadLift,
+  type VehicleLiftResult,
+} from './modernElevated';
+import {
   TRAFFIC_BOX_HALF,
   TRAFFIC_DECEL,
   TRAFFIC_DIR_DX,
@@ -80,7 +104,7 @@ const CHUNK_SIZE = 16; // 150×150 -> 10×10 (100 chunk), 144×144 -> 9×9 (81 c
 const TERRAIN_PX_PER_TILE = 12; // 16×12 = 192×192 pürüzsüz doku/chunk (60 FPS + sıfır dama)
 const VIADUCT_LIFT_PX = 14; // Viyadük (roadElev === 1) 2:1 izometrik tabliye yükselmesi
 const ROAD_CANVAS_PAD_X = 36;
-const ROAD_CANVAS_PAD_TOP = 40;
+const ROAD_CANVAS_PAD_TOP = ELEVATED_CANVAS_PAD_TOP; // en yüksek (+4) tabliye + korkuluk payı
 const ROAD_CANVAS_PAD_BOTTOM = 26;
 const MAX_VISIBLE_VEHICLE_SPRITES = 160;
 /** Tüm kara araçlarının evlere göre ölçeği (türler arası oran korunur). */
@@ -1860,6 +1884,7 @@ export class ModernRenderer implements IModernRenderer {
   private lastAtmoOverlayKey = '';
   private vehicleLightPool: Sprite[] = [];
   private pylonSprites = new Map<number, Sprite>();
+  private readonly vehicleLiftScratch: VehicleLiftResult = { liftPx: 0, inTunnel: false };
   private pylonTowerCells: number[] = [];
   private districtLabels: Text[] = [];
 
@@ -2745,7 +2770,7 @@ export class ModernRenderer implements IModernRenderer {
 
         const bounds: ModernWorldBounds = {
           minX: isoX(x0, y1) - TW,
-          minY: isoY(x0, y0) - TH - VIADUCT_LIFT_PX,
+          minY: isoY(x0, y0) - TH - ROAD_MAX_LIFT_PX - 16,
           maxX: isoX(x1, y0) + TW,
           maxY: isoY(x1, y1) + TH,
         };
@@ -2927,7 +2952,7 @@ export class ModernRenderer implements IModernRenderer {
       for (let x = c.x0; x < c.x1; x++) {
         const idx = row + x;
         const rc = road[idx];
-        const elev = rc > 0 && roadElev ? roadElev[idx] & 3 : 0;
+        const elev = rc > 0 && roadElev ? roadElev[idx] & 7 : 0;
         const zc = zone[idx];
         const hasOcc = occ[idx] >= 0 ? 1 : 0;
         const tc = terrain[idx];
@@ -2935,7 +2960,7 @@ export class ModernRenderer implements IModernRenderer {
 
         hZone = Math.imul(hZone ^ ((zc << 2) | (hasOcc << 1) | (rc > 0 ? 1 : 0)), 16777619);
         hForest = Math.imul(
-          hForest ^ ((tc << 6) | (elev << 4) | (pl << 3) | (zc > 0 ? 4 : 0) | (hasOcc << 1) | (rc > 0 ? 1 : 0)),
+          hForest ^ ((tc << 8) | (elev << 4) | (pl << 3) | (zc > 0 ? 4 : 0) | (hasOcc << 1) | (rc > 0 ? 1 : 0)),
           16777619,
         );
         if (includePipe) {
@@ -2949,6 +2974,7 @@ export class ModernRenderer implements IModernRenderer {
     }
 
     // Yol bağlantıları ve viyadük/tünel geçişleri komşu ±1 karo halkasına bağlı olduğu için ±1 tampon ile hashle
+    const roadXSig = (grid as { roadX?: Uint8Array }).roadX;
     let hRoad = Math.imul(2166136261 ^ interSig, 16777619);
     const ry0 = Math.max(0, c.y0 - 1);
     const ry1 = Math.min(h - 1, c.y1);
@@ -2959,11 +2985,16 @@ export class ModernRenderer implements IModernRenderer {
       for (let x = rx0; x <= rx1; x++) {
         const idx = row + x;
         const rc = road[idx];
-        const elev = rc > 0 && roadElev ? roadElev[idx] & 3 : 0;
+        const elev = rc > 0 && roadElev ? roadElev[idx] & 7 : 0;
+        const xr = roadXSig ? roadXSig[idx] : 0;
         const v =
           rc === 0
             ? 0
-            : (rc << 5) | (elev << 3) | ((roadDir[idx] & 3) << 1) | (terrain[idx] === TERRAIN_WATER ? 1 : 0);
+            : (xr > 0 ? (xr << 16) | (grid.roadXMeta[idx] << 8) : 0) |
+              (rc << 5) |
+              (elev << 2) |
+              ((roadDir[idx] & 3) << 0) |
+              (terrain[idx] === TERRAIN_WATER ? 1 << 30 : 0);
         hRoad = Math.imul(hRoad ^ v, 16777619);
       }
     }
@@ -3587,6 +3618,7 @@ export class ModernRenderer implements IModernRenderer {
     const grid = this.game.state.grid;
     const { w, h, road, roadDir, terrain } = grid;
     const roadElev = getGridRoadElev(grid);
+    const roadXArr = (grid as { roadX?: Uint8Array }).roadX;
 
     // Önce bu chunk'ta herhangi bir yol hücresi var mı hızlıca denetle (boş chunk'a sıfır canvas/GPU belleği!)
     let hasAnyRoad = false;
@@ -3600,9 +3632,14 @@ export class ModernRenderer implements IModernRenderer {
         if (road[idx] === 0) continue;
         hasAnyRoad = true;
         const ev = roadElev ? roadElev[idx] : 0;
-        if (ev === 1) hasViaduct = true;
+        if (isElevatedRoadCode(ev)) hasViaduct = true;
         else if (ev === 2) hasTunnel = true;
         else hasGround = true;
+        if (roadXArr && roadXArr[idx] > 0) {
+          const xev = roadXElevCode(grid.roadXMeta[idx]);
+          if (isElevatedRoadCode(xev)) hasViaduct = true;
+          else if (xev === 2) hasTunnel = true;
+        }
       }
     }
 
@@ -3649,17 +3686,23 @@ export class ModernRenderer implements IModernRenderer {
     ctx.clearRect(0, 0, pxW, pxH);
     ctx.setTransform(1, 0, 0, 1, -originX, -originY);
 
-    const roadCodeAt = (gx: number, gy: number): number => {
-      if (gx < 0 || gy < 0 || gx >= w || gy >= h) return 0;
-      return road[gy * w + gx];
+    // Kot / katlı kesişim farkındalıklı komşu erişimi: (x,y) ana katman yolundan (dx,dy) komşusuna
+    // bağlantı varsa komşunun o eksendeki yol kodu, yoksa 0 (ör. +2 viyadük yanındaki zemin yolu).
+    const linkCodeAt = (x: number, y: number, dx: number, dy: number): number =>
+      roadMainLinkedNeighborCode(grid, x, y, dx, dy);
+    // Bağlı komşu karonun (adım ekseninde) yol kodu ve kot kodu
+    const nbRoadCode = (x: number, y: number, nx: number, ny: number): number => {
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) return 0;
+      const nIdx = ny * w + nx;
+      return roadCodeOnLayer(grid, nIdx, roadLayerOnAxis(grid, nIdx, nx !== x ? 0 : 1));
     };
-
-    const elevAt = (gx: number, gy: number): number => {
-      if (gx < 0 || gy < 0 || gx >= w || gy >= h) return 0;
-      const idx = gy * w + gx;
-      if (road[idx] === 0) return 0;
-      return roadElev ? roadElev[idx] : 0;
+    const nbElevCode = (x: number, y: number, nx: number, ny: number): number => {
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) return 0;
+      const nIdx = ny * w + nx;
+      const layer = roadLayerOnAxis(grid, nIdx, nx !== x ? 0 : 1);
+      return layer < 0 ? 0 : roadElevCodeOnLayer(grid, nIdx, layer);
     };
+    const nbLift = (x: number, y: number, nx: number, ny: number): number => neighborRoadLiftPx(grid, x, y, nx, ny);
 
     const fillPoly = (pts: number[], fillStyle: string) => {
       if (pts.length < 6) return;
@@ -3969,8 +4012,8 @@ export class ModernRenderer implements IModernRenderer {
               ? ROAD_LINE_YELLOW
               : ROAD_LINE_WHITE;
         const lineW = st.rt === 'highway' ? 2.0 : 1.35;
-        const l1 = isViaduct ? (elevAt(lTurn.n1[0], lTurn.n1[1]) === 1 ? liftY : liftY * 0.5) : 0;
-        const l2 = isViaduct ? (elevAt(lTurn.n2[0], lTurn.n2[1]) === 1 ? liftY : liftY * 0.5) : 0;
+        const l1 = isViaduct ? (liftY + nbLift(x, y, lTurn.n1[0], lTurn.n1[1])) * 0.5 : 0;
+        const l2 = isViaduct ? (liftY + nbLift(x, y, lTurn.n2[0], lTurn.n2[1])) * 0.5 : 0;
         ctx.beginPath();
         ctx.moveTo(isoX(lTurn.p0x, lTurn.p0y), isoY(lTurn.p0x, lTurn.p0y) - l1);
         ctx.quadraticCurveTo(
@@ -3989,9 +4032,7 @@ export class ModernRenderer implements IModernRenderer {
       const armEdgeLift = (dir: 'n' | 's' | 'w' | 'e'): number => {
         const nx = dir === 'w' ? x - 1 : dir === 'e' ? x + 1 : x;
         const ny = dir === 'n' ? y - 1 : dir === 's' ? y + 1 : y;
-        const nbEv = elevAt(nx, ny);
-        if (isViaduct) return nbEv === 1 ? VIADUCT_LIFT_PX : VIADUCT_LIFT_PX * 0.5;
-        return nbEv === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+        return (liftY + nbLift(x, y, nx, ny)) * 0.5;
       };
 
       if (st.rt === 'road_4l_tree' && (isAxisNS || isAxisEW)) {
@@ -4207,10 +4248,10 @@ export class ModernRenderer implements IModernRenderer {
 
           const st = getRoadStyle(rc);
           const onWater = terrain[idx] === TERRAIN_WATER;
-          const rcN = roadCodeAt(x, y - 1);
-          const rcS = roadCodeAt(x, y + 1);
-          const rcW = roadCodeAt(x - 1, y);
-          const rcE = roadCodeAt(x + 1, y);
+          const rcN = linkCodeAt(x, y, 0, -1);
+          const rcS = linkCodeAt(x, y, 0, 1);
+          const rcW = linkCodeAt(x, y, -1, 0);
+          const rcE = linkCodeAt(x, y, 1, 0);
           const n = rcN > 0;
           const s = rcS > 0;
           const we = rcW > 0;
@@ -4226,10 +4267,10 @@ export class ModernRenderer implements IModernRenderer {
           const baseCss = hexCss(onWater ? ROAD_BRIDGE_DECK : st.curbColor);
           const lTurn = getLTurnEndpoints(x, y, n, s, we, ea);
           if (lTurn) {
-            const w0 = (r + getRoadStyle(roadCodeAt(lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
-            const w1 = (r + getRoadStyle(roadCodeAt(lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
-            const lift1 = elevAt(lTurn.n1[0], lTurn.n1[1]) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
-            const lift2 = elevAt(lTurn.n2[0], lTurn.n2[1]) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const w0 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
+            const w1 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
+            const lift1 = nbLift(x, y, lTurn.n1[0], lTurn.n1[1]) * 0.5;
+            const lift2 = nbLift(x, y, lTurn.n2[0], lTurn.n2[1]) * 0.5;
             drawBezierTurnRibbon(
               lTurn.p0x,
               lTurn.p0y,
@@ -4255,23 +4296,23 @@ export class ModernRenderer implements IModernRenderer {
           fillEllipse(cxp, cyp, r * TW * 0.54 * padBoost, r * TH * 0.54 * padBoost, baseCss);
 
           if (n) {
-            const eLift = elevAt(x, y - 1) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x, y - 1) * 0.5;
             drawTaperedArm(x, y, 'n', r, (r + getRoadStyle(rcN).curbHalf) * 0.5, baseCss, 0, eLift);
           }
           if (s) {
-            const eLift = elevAt(x, y + 1) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x, y + 1) * 0.5;
             drawTaperedArm(x, y, 's', r, (r + getRoadStyle(rcS).curbHalf) * 0.5, baseCss, 0, eLift);
           }
           if (we) {
-            const eLift = elevAt(x - 1, y) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x - 1, y) * 0.5;
             drawTaperedArm(x, y, 'w', r, (r + getRoadStyle(rcW).curbHalf) * 0.5, baseCss, 0, eLift);
           }
           if (ea) {
-            const eLift = elevAt(x + 1, y) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x + 1, y) * 0.5;
             drawTaperedArm(x, y, 'e', r, (r + getRoadStyle(rcE).curbHalf) * 0.5, baseCss, 0, eLift);
           }
 
-          if (!n && !s && (we || ea) && elevAt(x - 1, y) !== 1 && elevAt(x + 1, y) !== 1) {
+          if (!n && !s && (we || ea) && nbLift(x, y, x - 1, y) === 0 && nbLift(x, y, x + 1, y) === 0) {
             ctx.beginPath();
             ctx.moveTo(isoX(x + 0.04, y + 0.5 - r), isoY(x + 0.04, y + 0.5 - r));
             ctx.lineTo(isoX(x + 0.96, y + 0.5 - r), isoY(x + 0.96, y + 0.5 - r));
@@ -4280,7 +4321,7 @@ export class ModernRenderer implements IModernRenderer {
             ctx.strokeStyle = rgbaCss(ROAD_CURB, 0.72);
             ctx.lineWidth = 1.2;
             ctx.stroke();
-          } else if (!we && !ea && (n || s) && elevAt(x, y - 1) !== 1 && elevAt(x, y + 1) !== 1) {
+          } else if (!we && !ea && (n || s) && nbLift(x, y, x, y - 1) === 0 && nbLift(x, y, x, y + 1) === 0) {
             ctx.beginPath();
             ctx.moveTo(isoX(x + 0.5 - r, y + 0.04), isoY(x + 0.5 - r, y + 0.04));
             ctx.lineTo(isoX(x + 0.5 - r, y + 0.96), isoY(x + 0.5 - r, y + 0.96));
@@ -4303,10 +4344,10 @@ export class ModernRenderer implements IModernRenderer {
           if (roadElev && roadElev[idx] !== 0) continue;
 
           const st = getRoadStyle(rc);
-          const rcN = roadCodeAt(x, y - 1);
-          const rcS = roadCodeAt(x, y + 1);
-          const rcW = roadCodeAt(x - 1, y);
-          const rcE = roadCodeAt(x + 1, y);
+          const rcN = linkCodeAt(x, y, 0, -1);
+          const rcS = linkCodeAt(x, y, 0, 1);
+          const rcW = linkCodeAt(x, y, -1, 0);
+          const rcE = linkCodeAt(x, y, 1, 0);
           const n = rcN > 0;
           const s = rcS > 0;
           const we = rcW > 0;
@@ -4318,10 +4359,10 @@ export class ModernRenderer implements IModernRenderer {
 
           const lTurn = getLTurnEndpoints(x, y, n, s, we, ea);
           if (lTurn) {
-            const w0 = (a + getRoadStyle(roadCodeAt(lTurn.n1[0], lTurn.n1[1])).asphaltHalf) * 0.5;
-            const w1 = (a + getRoadStyle(roadCodeAt(lTurn.n2[0], lTurn.n2[1])).asphaltHalf) * 0.5;
-            const lift1 = elevAt(lTurn.n1[0], lTurn.n1[1]) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
-            const lift2 = elevAt(lTurn.n2[0], lTurn.n2[1]) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const w0 = (a + getRoadStyle(nbRoadCode(x, y, lTurn.n1[0], lTurn.n1[1])).asphaltHalf) * 0.5;
+            const w1 = (a + getRoadStyle(nbRoadCode(x, y, lTurn.n2[0], lTurn.n2[1])).asphaltHalf) * 0.5;
+            const lift1 = nbLift(x, y, lTurn.n1[0], lTurn.n1[1]) * 0.5;
+            const lift2 = nbLift(x, y, lTurn.n2[0], lTurn.n2[1]) * 0.5;
             drawBezierTurnRibbon(
               lTurn.p0x,
               lTurn.p0y,
@@ -4347,19 +4388,19 @@ export class ModernRenderer implements IModernRenderer {
           fillEllipse(cxp, cyp, a * TW * 0.54 * padBoost, a * TH * 0.54 * padBoost, toneCss);
 
           if (n) {
-            const eLift = elevAt(x, y - 1) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x, y - 1) * 0.5;
             drawTaperedArm(x, y, 'n', a, (a + getRoadStyle(rcN).asphaltHalf) * 0.5, toneCss, 0, eLift);
           }
           if (s) {
-            const eLift = elevAt(x, y + 1) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x, y + 1) * 0.5;
             drawTaperedArm(x, y, 's', a, (a + getRoadStyle(rcS).asphaltHalf) * 0.5, toneCss, 0, eLift);
           }
           if (we) {
-            const eLift = elevAt(x - 1, y) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x - 1, y) * 0.5;
             drawTaperedArm(x, y, 'w', a, (a + getRoadStyle(rcW).asphaltHalf) * 0.5, toneCss, 0, eLift);
           }
           if (ea) {
-            const eLift = elevAt(x + 1, y) === 1 ? VIADUCT_LIFT_PX * 0.5 : 0;
+            const eLift = nbLift(x, y, x + 1, y) * 0.5;
             drawTaperedArm(x, y, 'e', a, (a + getRoadStyle(rcE).asphaltHalf) * 0.5, toneCss, 0, eLift);
           }
         }
@@ -4374,10 +4415,10 @@ export class ModernRenderer implements IModernRenderer {
           if (rc === 0) continue;
           if (roadElev && roadElev[idx] !== 0) continue;
           const st = getRoadStyle(rc);
-          const n = roadCodeAt(x, y - 1) > 0;
-          const s = roadCodeAt(x, y + 1) > 0;
-          const we = roadCodeAt(x - 1, y) > 0;
-          const ea = roadCodeAt(x + 1, y) > 0;
+          const n = linkCodeAt(x, y, 0, -1) > 0;
+          const s = linkCodeAt(x, y, 0, 1) > 0;
+          const we = linkCodeAt(x, y, -1, 0) > 0;
+          const ea = linkCodeAt(x, y, 1, 0) > 0;
           drawCellMarkings(x, y, rc, st, n, s, we, ea, 0, false);
         }
       }
@@ -4571,14 +4612,14 @@ export class ModernRenderer implements IModernRenderer {
           const cxp = isoX(x + 0.5, y + 0.5);
           const cyp = isoY(x + 0.5, y + 0.5);
 
-          const rcN = roadCodeAt(x, y - 1);
-          const rcS = roadCodeAt(x, y + 1);
-          const rcW = roadCodeAt(x - 1, y);
-          const rcE = roadCodeAt(x + 1, y);
-          const evN = elevAt(x, y - 1);
-          const evS = elevAt(x, y + 1);
-          const evW = elevAt(x - 1, y);
-          const evE = elevAt(x + 1, y);
+          const rcN = linkCodeAt(x, y, 0, -1);
+          const rcS = linkCodeAt(x, y, 0, 1);
+          const rcW = linkCodeAt(x, y, -1, 0);
+          const rcE = linkCodeAt(x, y, 1, 0);
+          const evN = nbElevCode(x, y, x, y - 1);
+          const evS = nbElevCode(x, y, x, y + 1);
+          const evW = nbElevCode(x, y, x - 1, y);
+          const evE = nbElevCode(x, y, x + 1, y);
 
           // Yüzeyde temiz araziyi koruyan hafif kesikli yeraltı hizalama izi
           const traceCss = 'rgba(218, 178, 110, 0.24)';
@@ -4639,12 +4680,42 @@ export class ModernRenderer implements IModernRenderer {
       }
     }
 
+    // B2: Katlı kesişimde yolun altından geçen tünel (ikinci katman) için yüzey izi
+    if (hasTunnel && roadXArr) {
+      for (let y = c.y0; y < c.y1; y++) {
+        const row = y * w;
+        for (let x = c.x0; x < c.x1; x++) {
+          const idx = row + x;
+          if (roadXArr[idx] === 0 || roadXElevCode(grid.roadXMeta[idx]) !== 2) continue;
+          const traceCss = 'rgba(218, 178, 110, 0.3)';
+          if (roadXAxis(grid.roadXMeta[idx]) === 1) {
+            drawDashedCanvas(isoX(x + 0.5, y), isoY(x + 0.5, y), isoX(x + 0.5, y + 1), isoY(x + 0.5, y + 1), 4, 5, traceCss, 1.5);
+          } else {
+            drawDashedCanvas(isoX(x, y + 0.5), isoY(x, y + 0.5), isoX(x + 1, y + 0.5), isoY(x + 1, y + 0.5), 4, 5, traceCss, 1.5);
+          }
+        }
+      }
+    }
+
     // --- AŞAMA C: YÜKSELTİLMİŞ VİYADÜKLER (elev === 1, -14 px tabliye + zemin gölgesi + beton ayaklar + korkuluk) ---
     if (hasViaduct) {
-      const drawConcretePier = (cxp: number, cyp: number, wide: boolean) => {
-        const halfShaft = wide ? 4.6 : 3.6;
+      // Geçerli viyadük karosu bağlamı (kenar yüksekliği hesapları için)
+      let curVX = 0;
+      let curVY = 0;
+      let curVLift = VIADUCT_LIFT_PX;
+      const setViaductCell = (vx: number, vy: number, code: number): number => {
+        curVX = vx;
+        curVY = vy;
+        curVLift = roadElevLiftPx(code);
+        return curVLift;
+      };
+
+      const drawConcretePier = (cxp: number, cyp: number, wide: boolean, lift = VIADUCT_LIFT_PX) => {
+        // Yüksek kotlarda daha kalın gövde
+        const tall = lift > VIADUCT_LIFT_PX * 1.5;
+        const halfShaft = (wide ? 4.6 : 3.6) + (tall ? 0.8 : 0);
         const capHalf = wide ? 10.5 : 8.5;
-        const topY = cyp - VIADUCT_LIFT_PX + 3.5;
+        const topY = cyp - lift + 3.5;
         const baseY = cyp + 2.5;
 
         // Zemin ayak gölgesi
@@ -4798,7 +4869,7 @@ export class ModernRenderer implements IModernRenderer {
       };
 
       const viaductEdgeLift = (nx: number, ny: number): number => {
-        return elevAt(nx, ny) === 1 ? VIADUCT_LIFT_PX : VIADUCT_LIFT_PX * 0.5;
+        return (curVLift + nbLift(curVX, curVY, nx, ny)) * 0.5;
       };
 
       // C1: Zemin gölgesi (lift=0, sağ-alt kaydırılmış) + gerçekçi beton köprü ayakları (piers)
@@ -4807,26 +4878,28 @@ export class ModernRenderer implements IModernRenderer {
         for (let x = c.x0; x < c.x1; x++) {
           const idx = row + x;
           const rc = road[idx];
-          if (rc === 0 || !roadElev || roadElev[idx] !== 1) continue;
+          if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
+          const selfLift = setViaductCell(x, y, roadElev[idx]);
 
           const st = getRoadStyle(rc);
-          const rcN = roadCodeAt(x, y - 1);
-          const rcS = roadCodeAt(x, y + 1);
-          const rcW = roadCodeAt(x - 1, y);
-          const rcE = roadCodeAt(x + 1, y);
+          const rcN = linkCodeAt(x, y, 0, -1);
+          const rcS = linkCodeAt(x, y, 0, 1);
+          const rcW = linkCodeAt(x, y, -1, 0);
+          const rcE = linkCodeAt(x, y, 1, 0);
           const n = rcN > 0;
           const s = rcS > 0;
           const we = rcW > 0;
           const ea = rcE > 0;
           const r = st.curbHalf;
           const shCss = 'rgba(10, 16, 28, 0.36)';
-          const shDx = 6.5;
-          const shDy = 7.5;
+          // Yüksek tabliye gölgesi zemine daha uzağa düşer
+          const shDx = 2 + selfLift * 0.34;
+          const shDy = 2.6 + selfLift * 0.35;
 
           const lTurn = getLTurnEndpoints(x, y, n, s, we, ea);
           if (lTurn) {
-            const w0 = (r + getRoadStyle(roadCodeAt(lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
-            const w1 = (r + getRoadStyle(roadCodeAt(lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
+            const w0 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
+            const w1 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
             drawBezierTurnRibbon(
               lTurn.p0x,
               lTurn.p0y,
@@ -4862,11 +4935,19 @@ export class ModernRenderer implements IModernRenderer {
         for (let x = c.x0; x < c.x1; x++) {
           const idx = row + x;
           const rc = road[idx];
-          if (rc === 0 || !roadElev || roadElev[idx] !== 1) continue;
+          if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
+          const selfLift = setViaductCell(x, y, roadElev[idx]);
           const st = getRoadStyle(rc);
           const cxp = isoX(x + 0.5, y + 0.5);
-          const cyp = isoY(x + 0.5, y + 0.5);
-          drawConcretePier(cxp, cyp, st.isHighway || st.rt === 'road_6l');
+          const groundLift = terrainLiftPx(grid, x, y);
+          const cyp = isoY(x + 0.5, y + 0.5) - groundLift;
+          const wide = st.isHighway || st.rt === 'road_6l';
+          if (terrain[idx] === TERRAIN_WATER) {
+            // Su üstü köprü: ayaklar iki karoda bir, tabanda dalga köpüğü
+            if ((x + y) % 2 !== 0) continue;
+            drawPierFoam(ctx, cxp, cyp, wide);
+          }
+          drawConcretePier(cxp, cyp, wide, selfLift - groundLift);
         }
       }
 
@@ -4876,26 +4957,28 @@ export class ModernRenderer implements IModernRenderer {
         for (let x = c.x0; x < c.x1; x++) {
           const idx = row + x;
           const rc = road[idx];
-          if (rc === 0 || !roadElev || roadElev[idx] !== 1) continue;
+          if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
+          const selfLift = setViaductCell(x, y, roadElev[idx]);
 
           const st = getRoadStyle(rc);
-          const rcN = roadCodeAt(x, y - 1);
-          const rcS = roadCodeAt(x, y + 1);
-          const rcW = roadCodeAt(x - 1, y);
-          const rcE = roadCodeAt(x + 1, y);
+          const rcN = linkCodeAt(x, y, 0, -1);
+          const rcS = linkCodeAt(x, y, 0, 1);
+          const rcW = linkCodeAt(x, y, -1, 0);
+          const rcE = linkCodeAt(x, y, 1, 0);
           const n = rcN > 0;
           const s = rcS > 0;
           const we = rcW > 0;
           const ea = rcE > 0;
           const r = st.curbHalf;
-          const slabSkirtCss = '#6f7887';
-          const deckCss = '#bfc7d3';
-          const skirtLift = VIADUCT_LIFT_PX - 3.6;
+          const overWaterDeck = terrain[idx] === TERRAIN_WATER;
+          const slabSkirtCss = overWaterDeck ? '#3b5a72' : '#6f7887';
+          const deckCss = overWaterDeck ? '#aab6c3' : '#bfc7d3';
+          const skirtLift = selfLift - (overWaterDeck ? 4.6 : 3.6);
 
           const lTurn = getLTurnEndpoints(x, y, n, s, we, ea);
           if (lTurn) {
-            const w0 = (r + getRoadStyle(roadCodeAt(lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
-            const w1 = (r + getRoadStyle(roadCodeAt(lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
+            const w0 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
+            const w1 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
             const l0 = viaductEdgeLift(lTurn.n1[0], lTurn.n1[1]);
             const l1 = viaductEdgeLift(lTurn.n2[0], lTurn.n2[1]);
             drawBezierTurnRibbon(
@@ -4925,7 +5008,7 @@ export class ModernRenderer implements IModernRenderer {
               w1,
               deckCss,
               l0,
-              VIADUCT_LIFT_PX,
+              selfLift,
               l1,
             );
             continue;
@@ -4956,11 +5039,11 @@ export class ModernRenderer implements IModernRenderer {
           }
 
           // Üst beton tabliye yüzeyi (-14 px)
-          fillEllipse(cxp, cyp - VIADUCT_LIFT_PX, r * TW * 0.54 * padBoost, r * TH * 0.54 * padBoost, deckCss);
-          if (n) drawTaperedArm(x, y, 'n', r, (r + getRoadStyle(rcN).curbHalf) * 0.5, deckCss, VIADUCT_LIFT_PX, viaductEdgeLift(x, y - 1));
-          if (s) drawTaperedArm(x, y, 's', r, (r + getRoadStyle(rcS).curbHalf) * 0.5, deckCss, VIADUCT_LIFT_PX, viaductEdgeLift(x, y + 1));
-          if (we) drawTaperedArm(x, y, 'w', r, (r + getRoadStyle(rcW).curbHalf) * 0.5, deckCss, VIADUCT_LIFT_PX, viaductEdgeLift(x - 1, y));
-          if (ea) drawTaperedArm(x, y, 'e', r, (r + getRoadStyle(rcE).curbHalf) * 0.5, deckCss, VIADUCT_LIFT_PX, viaductEdgeLift(x + 1, y));
+          fillEllipse(cxp, cyp - selfLift, r * TW * 0.54 * padBoost, r * TH * 0.54 * padBoost, deckCss);
+          if (n) drawTaperedArm(x, y, 'n', r, (r + getRoadStyle(rcN).curbHalf) * 0.5, deckCss, selfLift, viaductEdgeLift(x, y - 1));
+          if (s) drawTaperedArm(x, y, 's', r, (r + getRoadStyle(rcS).curbHalf) * 0.5, deckCss, selfLift, viaductEdgeLift(x, y + 1));
+          if (we) drawTaperedArm(x, y, 'w', r, (r + getRoadStyle(rcW).curbHalf) * 0.5, deckCss, selfLift, viaductEdgeLift(x - 1, y));
+          if (ea) drawTaperedArm(x, y, 'e', r, (r + getRoadStyle(rcE).curbHalf) * 0.5, deckCss, selfLift, viaductEdgeLift(x + 1, y));
         }
       }
 
@@ -4971,19 +5054,20 @@ export class ModernRenderer implements IModernRenderer {
         for (let x = c.x0; x < c.x1; x++) {
           const idx = row + x;
           const rc = road[idx];
-          if (rc === 0 || !roadElev || roadElev[idx] !== 1) continue;
+          if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
+          const selfLift = setViaductCell(x, y, roadElev[idx]);
           const st = getRoadStyle(rc);
-          const n = roadCodeAt(x, y - 1) > 0;
-          const s = roadCodeAt(x, y + 1) > 0;
-          const we = roadCodeAt(x - 1, y) > 0;
-          const ea = roadCodeAt(x + 1, y) > 0;
+          const n = linkCodeAt(x, y, 0, -1) > 0;
+          const s = linkCodeAt(x, y, 0, 1) > 0;
+          const we = linkCodeAt(x, y, -1, 0) > 0;
+          const ea = linkCodeAt(x, y, 1, 0) > 0;
           const r = st.curbHalf;
           const lTurn = getLTurnEndpoints(x, y, n, s, we, ea);
           if (lTurn) continue;
 
           if (!we && !ea && (n || s)) {
-            const lN = n ? viaductEdgeLift(x, y - 1) : VIADUCT_LIFT_PX;
-            const lS = s ? viaductEdgeLift(x, y + 1) : VIADUCT_LIFT_PX;
+            const lN = n ? viaductEdgeLift(x, y - 1) : selfLift;
+            const lS = s ? viaductEdgeLift(x, y + 1) : selfLift;
             // Batı kenarı (arka-sol)
             drawParapetWall(
               isoX(x + 0.5 - r, y),
@@ -4994,8 +5078,8 @@ export class ModernRenderer implements IModernRenderer {
               true,
             );
           } else if (!n && !s && (we || ea)) {
-            const lW = we ? viaductEdgeLift(x - 1, y) : VIADUCT_LIFT_PX;
-            const lE = ea ? viaductEdgeLift(x + 1, y) : VIADUCT_LIFT_PX;
+            const lW = we ? viaductEdgeLift(x - 1, y) : selfLift;
+            const lE = ea ? viaductEdgeLift(x + 1, y) : selfLift;
             // Kuzey kenarı (arka-sağ)
             drawParapetWall(
               isoX(x, y + 0.5 - r),
@@ -5015,13 +5099,14 @@ export class ModernRenderer implements IModernRenderer {
         for (let x = c.x0; x < c.x1; x++) {
           const idx = row + x;
           const rc = road[idx];
-          if (rc === 0 || !roadElev || roadElev[idx] !== 1) continue;
+          if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
+          const selfLift = setViaductCell(x, y, roadElev[idx]);
 
           const st = getRoadStyle(rc);
-          const rcN = roadCodeAt(x, y - 1);
-          const rcS = roadCodeAt(x, y + 1);
-          const rcW = roadCodeAt(x - 1, y);
-          const rcE = roadCodeAt(x + 1, y);
+          const rcN = linkCodeAt(x, y, 0, -1);
+          const rcS = linkCodeAt(x, y, 0, 1);
+          const rcW = linkCodeAt(x, y, -1, 0);
+          const rcE = linkCodeAt(x, y, 1, 0);
           const n = rcN > 0;
           const s = rcS > 0;
           const we = rcW > 0;
@@ -5033,8 +5118,8 @@ export class ModernRenderer implements IModernRenderer {
 
           const lTurn = getLTurnEndpoints(x, y, n, s, we, ea);
           if (lTurn) {
-            const w0 = (a + getRoadStyle(roadCodeAt(lTurn.n1[0], lTurn.n1[1])).asphaltHalf) * 0.5;
-            const w1 = (a + getRoadStyle(roadCodeAt(lTurn.n2[0], lTurn.n2[1])).asphaltHalf) * 0.5;
+            const w0 = (a + getRoadStyle(nbRoadCode(x, y, lTurn.n1[0], lTurn.n1[1])).asphaltHalf) * 0.5;
+            const w1 = (a + getRoadStyle(nbRoadCode(x, y, lTurn.n2[0], lTurn.n2[1])).asphaltHalf) * 0.5;
             drawBezierTurnRibbon(
               lTurn.p0x,
               lTurn.p0y,
@@ -5047,7 +5132,7 @@ export class ModernRenderer implements IModernRenderer {
               w1,
               toneCss,
               viaductEdgeLift(lTurn.n1[0], lTurn.n1[1]),
-              VIADUCT_LIFT_PX,
+              selfLift,
               viaductEdgeLift(lTurn.n2[0], lTurn.n2[1]),
             );
             continue;
@@ -5055,14 +5140,14 @@ export class ModernRenderer implements IModernRenderer {
 
           const connCount = (n ? 1 : 0) + (s ? 1 : 0) + (we ? 1 : 0) + (ea ? 1 : 0);
           const cxp = isoX(x + 0.5, y + 0.5);
-          const cyp = isoY(x + 0.5, y + 0.5) - VIADUCT_LIFT_PX;
+          const cyp = isoY(x + 0.5, y + 0.5) - selfLift;
           const padBoost = connCount >= 3 ? 1.12 : 1.02;
           fillEllipse(cxp, cyp, a * TW * 0.54 * padBoost, a * TH * 0.54 * padBoost, toneCss);
 
-          if (n) drawTaperedArm(x, y, 'n', a, (a + getRoadStyle(rcN).asphaltHalf) * 0.5, toneCss, VIADUCT_LIFT_PX, viaductEdgeLift(x, y - 1));
-          if (s) drawTaperedArm(x, y, 's', a, (a + getRoadStyle(rcS).asphaltHalf) * 0.5, toneCss, VIADUCT_LIFT_PX, viaductEdgeLift(x, y + 1));
-          if (we) drawTaperedArm(x, y, 'w', a, (a + getRoadStyle(rcW).asphaltHalf) * 0.5, toneCss, VIADUCT_LIFT_PX, viaductEdgeLift(x - 1, y));
-          if (ea) drawTaperedArm(x, y, 'e', a, (a + getRoadStyle(rcE).asphaltHalf) * 0.5, toneCss, VIADUCT_LIFT_PX, viaductEdgeLift(x + 1, y));
+          if (n) drawTaperedArm(x, y, 'n', a, (a + getRoadStyle(rcN).asphaltHalf) * 0.5, toneCss, selfLift, viaductEdgeLift(x, y - 1));
+          if (s) drawTaperedArm(x, y, 's', a, (a + getRoadStyle(rcS).asphaltHalf) * 0.5, toneCss, selfLift, viaductEdgeLift(x, y + 1));
+          if (we) drawTaperedArm(x, y, 'w', a, (a + getRoadStyle(rcW).asphaltHalf) * 0.5, toneCss, selfLift, viaductEdgeLift(x - 1, y));
+          if (ea) drawTaperedArm(x, y, 'e', a, (a + getRoadStyle(rcE).asphaltHalf) * 0.5, toneCss, selfLift, viaductEdgeLift(x + 1, y));
         }
       }
 
@@ -5072,28 +5157,29 @@ export class ModernRenderer implements IModernRenderer {
         for (let x = c.x0; x < c.x1; x++) {
           const idx = row + x;
           const rc = road[idx];
-          if (rc === 0 || !roadElev || roadElev[idx] !== 1) continue;
+          if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
+          const selfLift = setViaductCell(x, y, roadElev[idx]);
 
           const st = getRoadStyle(rc);
-          const n = roadCodeAt(x, y - 1) > 0;
-          const s = roadCodeAt(x, y + 1) > 0;
-          const we = roadCodeAt(x - 1, y) > 0;
-          const ea = roadCodeAt(x + 1, y) > 0;
+          const n = linkCodeAt(x, y, 0, -1) > 0;
+          const s = linkCodeAt(x, y, 0, 1) > 0;
+          const we = linkCodeAt(x, y, -1, 0) > 0;
+          const ea = linkCodeAt(x, y, 1, 0) > 0;
           const r = st.curbHalf;
 
-          drawCellMarkings(x, y, rc, st, n, s, we, ea, VIADUCT_LIFT_PX, true);
+          drawCellMarkings(x, y, rc, st, n, s, we, ea, selfLift, true);
 
           const lTurn = getLTurnEndpoints(x, y, n, s, we, ea);
           if (lTurn) {
-            const w0 = (r + getRoadStyle(roadCodeAt(lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
-            const w1 = (r + getRoadStyle(roadCodeAt(lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
+            const w0 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n1[0], lTurn.n1[1])).curbHalf) * 0.5;
+            const w1 = (r + getRoadStyle(nbRoadCode(x, y, lTurn.n2[0], lTurn.n2[1])).curbHalf) * 0.5;
             const l0 = viaductEdgeLift(lTurn.n1[0], lTurn.n1[1]);
             const l1 = viaductEdgeLift(lTurn.n2[0], lTurn.n2[1]);
-            drawCurvedParapet(lTurn.p0x, lTurn.p0y, x + 0.5, y + 0.5, lTurn.p2x, lTurn.p2y, w0, r, w1, l0, VIADUCT_LIFT_PX, l1, 1);
-            drawCurvedParapet(lTurn.p0x, lTurn.p0y, x + 0.5, y + 0.5, lTurn.p2x, lTurn.p2y, w0, r, w1, l0, VIADUCT_LIFT_PX, l1, -1);
+            drawCurvedParapet(lTurn.p0x, lTurn.p0y, x + 0.5, y + 0.5, lTurn.p2x, lTurn.p2y, w0, r, w1, l0, selfLift, l1, 1);
+            drawCurvedParapet(lTurn.p0x, lTurn.p0y, x + 0.5, y + 0.5, lTurn.p2x, lTurn.p2y, w0, r, w1, l0, selfLift, l1, -1);
           } else if (!we && !ea && (n || s)) {
-            const lN = n ? viaductEdgeLift(x, y - 1) : VIADUCT_LIFT_PX;
-            const lS = s ? viaductEdgeLift(x, y + 1) : VIADUCT_LIFT_PX;
+            const lN = n ? viaductEdgeLift(x, y - 1) : selfLift;
+            const lS = s ? viaductEdgeLift(x, y + 1) : selfLift;
             // Doğu kenarı (ön-sağ)
             drawParapetWall(
               isoX(x + 0.5 + r, y),
@@ -5104,8 +5190,8 @@ export class ModernRenderer implements IModernRenderer {
               false,
             );
           } else if (!n && !s && (we || ea)) {
-            const lW = we ? viaductEdgeLift(x - 1, y) : VIADUCT_LIFT_PX;
-            const lE = ea ? viaductEdgeLift(x + 1, y) : VIADUCT_LIFT_PX;
+            const lW = we ? viaductEdgeLift(x - 1, y) : selfLift;
+            const lE = ea ? viaductEdgeLift(x + 1, y) : selfLift;
             // Güney kenarı (ön-sol)
             drawParapetWall(
               isoX(x, y + 0.5 + r),
@@ -5120,9 +5206,9 @@ export class ModernRenderer implements IModernRenderer {
             if (!n) {
               drawParapetWall(
                 isoX(x + 0.5 - r, y + 0.5 - r),
-                isoY(x + 0.5 - r, y + 0.5 - r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 - r, y + 0.5 - r) - selfLift,
                 isoX(x + 0.5 + r, y + 0.5 - r),
-                isoY(x + 0.5 + r, y + 0.5 - r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 + r, y + 0.5 - r) - selfLift,
                 3.6,
                 true,
               );
@@ -5130,9 +5216,9 @@ export class ModernRenderer implements IModernRenderer {
             if (!we) {
               drawParapetWall(
                 isoX(x + 0.5 - r, y + 0.5 - r),
-                isoY(x + 0.5 - r, y + 0.5 - r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 - r, y + 0.5 - r) - selfLift,
                 isoX(x + 0.5 - r, y + 0.5 + r),
-                isoY(x + 0.5 - r, y + 0.5 + r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 - r, y + 0.5 + r) - selfLift,
                 3.6,
                 true,
               );
@@ -5140,9 +5226,9 @@ export class ModernRenderer implements IModernRenderer {
             if (!s) {
               drawParapetWall(
                 isoX(x + 0.5 - r, y + 0.5 + r),
-                isoY(x + 0.5 - r, y + 0.5 + r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 - r, y + 0.5 + r) - selfLift,
                 isoX(x + 0.5 + r, y + 0.5 + r),
-                isoY(x + 0.5 + r, y + 0.5 + r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 + r, y + 0.5 + r) - selfLift,
                 3.8,
                 false,
               );
@@ -5150,12 +5236,90 @@ export class ModernRenderer implements IModernRenderer {
             if (!ea) {
               drawParapetWall(
                 isoX(x + 0.5 + r, y + 0.5 - r),
-                isoY(x + 0.5 + r, y + 0.5 - r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 + r, y + 0.5 - r) - selfLift,
                 isoX(x + 0.5 + r, y + 0.5 + r),
-                isoY(x + 0.5 + r, y + 0.5 + r) - VIADUCT_LIFT_PX,
+                isoY(x + 0.5 + r, y + 0.5 + r) - selfLift,
                 3.8,
                 false,
               );
+            }
+          }
+        }
+      }
+
+      // C4: Su üstü köprü karoları — iki yanda çelik kafes (Warren) korkuluk
+      for (let y = c.y0; y < c.y1; y++) {
+        const row = y * w;
+        for (let x = c.x0; x < c.x1; x++) {
+          const idx = row + x;
+          const rc = road[idx];
+          if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx]) || terrain[idx] !== TERRAIN_WATER) continue;
+          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const r = getRoadStyle(rc).curbHalf;
+          const n = linkCodeAt(x, y, 0, -1) > 0;
+          const s = linkCodeAt(x, y, 0, 1) > 0;
+          const we = linkCodeAt(x, y, -1, 0) > 0;
+          const ea = linkCodeAt(x, y, 1, 0) > 0;
+          if ((n || s) && !we && !ea) {
+            const l0 = n ? viaductEdgeLift(x, y - 1) : selfLift;
+            const l1 = s ? viaductEdgeLift(x, y + 1) : selfLift;
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 1, -1, r, l0, l1, false);
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 1, 1, r, l0, l1, true);
+          } else if ((we || ea) && !n && !s) {
+            const l0 = we ? viaductEdgeLift(x - 1, y) : selfLift;
+            const l1 = ea ? viaductEdgeLift(x + 1, y) : selfLift;
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 0, -1, r, l0, l1, false);
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 0, 1, r, l0, l1, true);
+          }
+        }
+      }
+
+      // C5: Katlı kesişim üst geçitleri (ikinci katman) — alttaki yolla kavşak yapmadan geçen tabliye
+      if (roadXArr) {
+        const sides: ReadonlyArray<readonly ['n' | 's' | 'w' | 'e', number, number]> = [
+          ['n', 0, -1],
+          ['s', 0, 1],
+          ['w', -1, 0],
+          ['e', 1, 0],
+        ];
+        for (let y = c.y0; y < c.y1; y++) {
+          const row = y * w;
+          for (let x = c.x0; x < c.x1; x++) {
+            const idx = row + x;
+            const xc = roadXArr[idx];
+            if (xc === 0) continue;
+            const meta = grid.roadXMeta[idx];
+            const xcode = roadXElevCode(meta);
+            if (!isElevatedRoadCode(xcode)) continue;
+            const axis = roadXAxis(meta);
+            const lift = roadElevLiftPx(xcode);
+            const st = getRoadStyle(xc);
+            const r = st.curbHalf;
+            const a = st.asphaltHalf;
+            const shDx = 2 + lift * 0.34;
+            const shDy = 2.6 + lift * 0.35;
+            const toneCss = hexCss(st.asphaltColor);
+            const edge: Array<{ dir: 'n' | 's' | 'w' | 'e'; lift: number }> = [];
+            for (const [dir, dx, dy] of sides) {
+              if ((dx !== 0 ? 0 : 1) !== axis) continue;
+              const linked = roadLayerLinkedNeighborCode(grid, x, y, 1, dx, dy) > 0;
+              edge.push({ dir, lift: linked ? (lift + nbLift(x, y, x + dx, y + dy)) * 0.5 : lift });
+            }
+            for (const e of edge) drawTaperedArm(x, y, e.dir, r, r, 'rgba(10, 16, 28, 0.34)', 0, 0, shDx, shDy);
+            for (const e of edge) drawTaperedArm(x, y, e.dir, r, r, '#6f7887', lift - 3.6, Math.max(0, e.lift - 3.6));
+            for (const e of edge) drawTaperedArm(x, y, e.dir, r, r, '#bfc7d3', lift, e.lift);
+            for (const e of edge) drawTaperedArm(x, y, e.dir, a, a, toneCss, lift, e.lift);
+            // Orta şerit çizgisi ve iki yanda beton korkuluk
+            const l0 = edge[0]?.lift ?? lift;
+            const l1 = edge[1]?.lift ?? lift;
+            if (axis === 1) {
+              drawDashedCanvas(isoX(x + 0.5, y), isoY(x + 0.5, y) - l0, isoX(x + 0.5, y + 1), isoY(x + 0.5, y + 1) - l1, 5, 4, rgbaCss(ROAD_LINE_WHITE, 0.8), 1.2);
+              drawParapetWall(isoX(x + 0.5 - r, y), isoY(x + 0.5 - r, y) - l0, isoX(x + 0.5 - r, y + 1), isoY(x + 0.5 - r, y + 1) - l1, 3.6, true);
+              drawParapetWall(isoX(x + 0.5 + r, y), isoY(x + 0.5 + r, y) - l0, isoX(x + 0.5 + r, y + 1), isoY(x + 0.5 + r, y + 1) - l1, 4.0, false);
+            } else {
+              drawDashedCanvas(isoX(x, y + 0.5), isoY(x, y + 0.5) - l0, isoX(x + 1, y + 0.5), isoY(x + 1, y + 0.5) - l1, 5, 4, rgbaCss(ROAD_LINE_WHITE, 0.8), 1.2);
+              drawParapetWall(isoX(x, y + 0.5 - r), isoY(x, y + 0.5 - r) - l0, isoX(x + 1, y + 0.5 - r), isoY(x + 1, y + 0.5 - r) - l1, 3.6, true);
+              drawParapetWall(isoX(x, y + 0.5 + r), isoY(x, y + 0.5 + r) - l0, isoX(x + 1, y + 0.5 + r), isoY(x + 1, y + 0.5 + r) - l1, 4.0, false);
             }
           }
         }
@@ -5214,7 +5378,8 @@ export class ModernRenderer implements IModernRenderer {
     }
 
     // Direk yerleşimi bina/yol çakışmasına duyarlı olduğundan yol+bina sayısı da imzaya girer
-    return `${plHash}|${bHash >>> 0}|${powHash}|${isPowerOverlay ? 1 : 0}|${pipeView ? 1 : 0}|${hasPylonTex}|${this.effectiveBuildingTint}|${w}|${buildings.length}`;
+    const zoneHash = plHash !== 0 ? fastUint8ArrayHash(grid.zone) : 0;
+    return `${plHash}|${zoneHash}|${bHash >>> 0}|${powHash}|${isPowerOverlay ? 1 : 0}|${pipeView ? 1 : 0}|${hasPylonTex}|${this.effectiveBuildingTint}|${w}|${buildings.length}`;
   }
 
   private syncPowerPylons(vis: GridRect): boolean {
@@ -5246,6 +5411,9 @@ export class ModernRenderer implements IModernRenderer {
 
     const canPlaceVisualPylon = (idx: number): boolean => {
       if (road[idx] > 0) return false;
+      // Direkler suya, imarlı parsellere ve bina üstüne dikilmez (tel açıklığı üstlerinden geçer)
+      if (grid.terrain[idx] === TERRAIN_WATER) return false;
+      if (grid.zone[idx] > 0) return false;
       const bid = occ[idx];
       if (bid >= 0 && nonPylonBuildingIds.has(bid)) return false;
       return true;
@@ -5372,7 +5540,8 @@ export class ModernRenderer implements IModernRenderer {
         y >= vis.minY - margin &&
         y <= vis.maxY + margin;
 
-      sp.position.set(isoX(x + 0.5, y + 0.5), isoY(x + 1, y + 1));
+      // Direk kendi karosunun arazi yüksekliğinde durur
+      sp.position.set(isoX(x + 0.5, y + 0.5), isoY(x + 1, y + 1) - terrainLiftPx(grid, x, y));
       if (inView && hasPylonTex && pylonTex.width > 2) {
         // Gerçekçi direk ölçeği (binalardan dev olmasın!)
         const sc = (TW * 0.54) / pylonTex.width;
@@ -5447,7 +5616,8 @@ export class ModernRenderer implements IModernRenderer {
       energized: boolean,
     ) => {
       const dist = Math.hypot(x1 - x0, y1 - y0);
-      const sag = clamp(dist * 0.085, 4, 15);
+      // Uzun (su üstü) açıklıklarda tel daha fazla sarkar
+      const sag = clamp(dist * 0.085, 4, 30);
       const mx = (x0 + x1) * 0.5;
       const my = (y0 + y1) * 0.5 + sag;
       const col = isPowerOverlay ? (energized ? 0xffe066 : 0xe85468) : 0x1b222e;
@@ -5466,7 +5636,7 @@ export class ModernRenderer implements IModernRenderer {
       const x = idx % w;
       const y = (idx - x) / w;
       const sx = isoX(x + 0.5, y + 0.5);
-      const sy = isoY(x + 0.5, y + 0.5) - wireHeight;
+      const sy = isoY(x + 0.5, y + 0.5) - wireHeight - terrainLiftPx(grid, x, y);
       const energized = powered[idx] === 1;
 
       if (!hasPylonTex) {
@@ -5476,9 +5646,9 @@ export class ModernRenderer implements IModernRenderer {
         g.stroke({ width: 1.4, color: 0x7b8594, alpha: wireAlpha });
       }
 
-      // 5 karo yarıçapında en yakın direkleri bağla (4 yön hattı boyunca veya doğrudan)
+      // Hat boyunca en yakın direklere bağla; su / imar üstünde direksiz uzun açıklıklar serbest
       let connected = 0;
-      const maxSearch = 5;
+      const maxSearch = 12;
       const dirs: ReadonlyArray<[number, number]> = [
         [1, 0],
         [0, 1],
@@ -5505,7 +5675,7 @@ export class ModernRenderer implements IModernRenderer {
                   sx,
                   sy,
                   isoX(nx + 0.5, ny + 0.5),
-                  isoY(nx + 0.5, ny + 0.5) - wireHeight,
+                  isoY(nx + 0.5, ny + 0.5) - wireHeight - terrainLiftPx(grid, nx, ny),
                   energized || powered[nIdx] === 1,
                 );
               }
@@ -5552,7 +5722,7 @@ export class ModernRenderer implements IModernRenderer {
               sx,
               sy,
               isoX(nx + 0.5, ny + 0.5),
-              isoY(nx + 0.5, ny + 0.5) - wireHeight,
+              isoY(nx + 0.5, ny + 0.5) - wireHeight - terrainLiftPx(grid, nx, ny),
               energized || powered[bestIdx] === 1,
             );
           }
@@ -5941,7 +6111,7 @@ export class ModernRenderer implements IModernRenderer {
         const tx = clamp(Math.floor(fx), 0, grid.w - 1);
         const ty = clamp(Math.floor(fy), 0, grid.h - 1);
         const ev = roadElev[ty * grid.w + tx];
-        if (ev === 1) liftPx = VIADUCT_LIFT_PX;
+        if (isElevatedRoadCode(ev)) liftPx = roadElevLiftPx(ev);
         else if (ev === 2) inTunnel = true;
       }
       const sx = isoX(fx, fy);
@@ -6654,6 +6824,10 @@ export class ModernRenderer implements IModernRenderer {
     if (roadElev) {
       roadHash = (Math.imul(roadHash ^ fastUint8ArrayHash(roadElev), 16777619)) >>> 0;
     }
+    const roadXH = (grid as { roadX?: Uint8Array }).roadX;
+    if (roadXH) {
+      roadHash = (Math.imul(roadHash ^ fastUint8ArrayHash(roadXH) ^ fastUint8ArrayHash(grid.roadXMeta), 16777619)) >>> 0;
+    }
     if (roadHash === this.lastRoadGridHash && this.roadCells.length > 0) {
       return;
     }
@@ -6771,12 +6945,13 @@ export class ModernRenderer implements IModernRenderer {
       const idx = this.roadCells[i];
       const x = idx % w;
       const y = (idx - x) / w;
+      // Kot farkındalıklı derece: katlı geçit ve viyadük yanı kavşak sayılmaz (sinyal/dur çizgisi yok)
       let n = 0;
-      if (x > 0 && road[idx - 1] > 0) n++;
-      if (x < w - 1 && road[idx + 1] > 0) n++;
-      if (y > 0 && road[idx - w] > 0) n++;
-      if (y < h - 1 && road[idx + w] > 0) n++;
-      if (n >= 3) mask[idx] = 1;
+      if (x > 0 && road[idx - 1] > 0 && roadStepLinked(grid, idx, idx - 1, 0)) n++;
+      if (x < w - 1 && road[idx + 1] > 0 && roadStepLinked(grid, idx, idx + 1, 0)) n++;
+      if (y > 0 && road[idx - w] > 0 && roadStepLinked(grid, idx, idx - w, 1)) n++;
+      if (y < h - 1 && road[idx + w] > 0 && roadStepLinked(grid, idx, idx + w, 1)) n++;
+      if (n >= 3 && !hasRoadCrossing(grid, idx)) mask[idx] = 1;
     }
     this.junctionMask = mask;
     this.junctionMaskHash = this.lastRoadGridHash;
@@ -7068,6 +7243,9 @@ export class ModernRenderer implements IModernRenderer {
       const ny = gy + dy;
       if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
       if (road[ny * w + nx] === 0) continue;
+      // Kot farkındalığı: viyadük yanındaki zemin yoluna atlama yok; katlı geçitte katman değiştirme yok
+      if (!roadStepLinked(this.game.state.grid, curIdx, ny * w + nx, dCode & 1)) continue;
+      if (prevGx >= 0 && hasRoadCrossing(this.game.state.grid, curIdx) && (prevGx !== gx ? 0 : 1) !== (dCode & 1)) continue;
 
       if (nx === prevGx && ny === prevGy) {
         fallback.push({ x: nx, y: ny });
@@ -7372,15 +7550,10 @@ export class ModernRenderer implements IModernRenderer {
       let liftPx = 0;
       let inTunnel = false;
       if (roadElev) {
-        const evA = roadElev[fromCell];
-        const evB = roadElev[toCell];
-        if (evA === 2 && evB === 2) {
-          inTunnel = true;
-        } else if ((evA === 2 && v.t < 0.6) || (evB === 2 && v.t > 0.4)) {
-          inTunnel = true;
-        } else if (evA === 1 || evB === 1) {
-          liftPx = (evA === 1 ? VIADUCT_LIFT_PX : 0) * (1 - v.t) + (evB === 1 ? VIADUCT_LIFT_PX : 0) * v.t;
-        }
+        // Kot farkındalıklı yükseklik: köprü/viyadük tabliyesi, tünel ve katlı geçit altı (üst tabliye örter)
+        vehicleRoadLift(grid, fromCell, toCell, v.t, this.vehicleLiftScratch);
+        liftPx = this.vehicleLiftScratch.liftPx;
+        inTunnel = this.vehicleLiftScratch.inTunnel;
       }
       const sx = isoX(fx, fy);
       const sy = isoY(fx, fy) - liftPx;
@@ -8033,6 +8206,22 @@ export class ModernRenderer implements IModernRenderer {
       this.lampSpots,
       MAX_LAMPS,
     );
+    // Katlı geçit karosunda alttaki yolun lambaları üst tabliyeyi delmesin
+    const lampRoadX = (grid as { roadX?: Uint8Array }).roadX;
+    if (lampRoadX) {
+      let kept = 0;
+      for (let i = 0; i < this.lampSpotCount; i++) {
+        const sp = this.lampSpots[i];
+        if (lampRoadX[sp.cellY * w + sp.cellX] > 0) continue;
+        if (kept !== i) {
+          const tmp = this.lampSpots[kept];
+          this.lampSpots[kept] = sp;
+          this.lampSpots[i] = tmp;
+        }
+        kept++;
+      }
+      this.lampSpotCount = kept;
+    }
 
     let structureChanged = false;
     for (let i = 0; i < this.lampSpotCount; i++) {
@@ -8047,7 +8236,7 @@ export class ModernRenderer implements IModernRenderer {
       const ptex = spot.kind === 'median' ? tex.median : spot.kind === 'highway' ? tex.highway : tex.street;
       if (sp.texture !== ptex) sp.texture = ptex;
       sp.anchor.set(spot.kind === 'median' ? tex.medianAnchorX : tex.sideAnchorX, tex.anchorY);
-      const lift = spot.elevated ? VIADUCT_LIFT_PX : 0;
+      const lift = spot.elevated ? roadElevLiftPx(this.game.state.grid.roadElev[spot.cellY * this.game.state.grid.w + spot.cellX]) : 0;
       sp.position.set(isoX(spot.gx, spot.gy), isoY(spot.gx, spot.gy) - lift);
       sp.scale.set(spot.armRight ? tex.texScale : -tex.texScale, tex.texScale);
       const z = spot.cellX + spot.cellY + 2 - 0.05;
@@ -8419,7 +8608,7 @@ export class ModernRenderer implements IModernRenderer {
         if (s.cellX < minX || s.cellX > maxX || s.cellY < minY || s.cellY > maxY) continue;
         // Fotosel kademeli yanma: her lambanın kendi eşiği
         if (s.seed * 0.55 > lampLight) continue;
-        const lift = s.elevated ? VIADUCT_LIFT_PX : 0;
+        const lift = s.elevated ? roadElevLiftPx(grid.roadElev[s.cellY * w + s.cellX]) : 0;
         const depth = s.cellX + s.cellY + 2 - 0.05;
         const footX = isoX(s.gx, s.gy);
         const footY = isoY(s.gx, s.gy) - lift;
@@ -8794,27 +8983,10 @@ export class ModernRenderer implements IModernRenderer {
     let minGy = 9999;
     let maxGy = -1;
 
-    // Yol önizlemesinde viyadük (1) veya tünel (2) yüksekliğini çalışma zamanı güvenli tespit et
-    const pExt = p as unknown as {
-      roadElev?: number;
-      elevation?: number;
-      elev?: number;
-      elevationMode?: string;
-    };
-    let previewRoadElev = 0;
-    if (p.kind === 'road') {
-      const rawNum = pExt.roadElev ?? pExt.elevation ?? pExt.elev;
-      if (rawNum === 1 || rawNum === 2) {
-        previewRoadElev = rawNum;
-      } else {
-        const hint = `${pExt.elevationMode ?? ''} ${p.label ?? ''}`.toLocaleLowerCase('tr-TR');
-        if (hint.includes('viyadük') || hint.includes('viaduct') || hint.includes('yükselt')) {
-          previewRoadElev = 1;
-        } else if (hint.includes('tünel') || hint.includes('tunnel') || hint.includes('yeraltı')) {
-          previewRoadElev = 2;
-        }
-      }
-    }
+    // Yol önizlemesi: her karonun planlanan kotu (−1 tünel, 0 zemin, +1..+4 köprü/viyadük)
+    const previewLevelOf = (c: { level?: number }): number =>
+      p.kind === 'road' ? (c.level ?? p.roadLevel ?? 0) : 0;
+    let previewMaxLift = 0;
 
     for (let i = 0; i < cells.length; i++) {
       const c = cells[i];
@@ -8825,36 +8997,38 @@ export class ModernRenderer implements IModernRenderer {
       if (c.y > maxGy) maxGy = c.y;
 
       const isBulldoze = p.kind === 'bulldoze';
-      const cellExt = c as unknown as { roadElev?: number; elev?: number };
-      const cellElev = p.kind === 'road' ? (cellExt.roadElev ?? cellExt.elev ?? previewRoadElev) : 0;
+      const cellLevel = previewLevelOf(c);
 
-      if (p.kind === 'road' && cellElev === 1) {
-        // Viyadük önizlemesi: açık gök / adaçayı + zemin ayak rehberi + -14 px yükseltilmiş tabliye
-        const colFill = c.valid ? 0x38d9e8 : ACCENT_CRIMSON;
-        const colStroke = c.valid ? 0x5eead4 : ACCENT_CRIMSON;
+      if (p.kind === 'road' && cellLevel > 0) {
+        // Köprü / viyadük önizlemesi: zemin ayak rehberi + kot yüksekliğinde tabliye (kademe rengi)
+        const lift = cellLevel * VIADUCT_LIFT_PX;
+        if (lift > previewMaxLift) previewMaxLift = lift;
+        const tint = roadLevelTint(cellLevel);
+        const colFill = c.valid ? tint : ACCENT_CRIMSON;
+        const colStroke = c.valid ? (c.crossing ? 0xffffff : tint) : ACCENT_CRIMSON;
         drawDiamond(g, c.x, c.y, 0.14).fill({ color: 0x0b1522, alpha: 0.28 });
         const cxp = isoX(c.x + 0.5, c.y + 0.5);
         const cyp = isoY(c.x + 0.5, c.y + 0.5);
         g.moveTo(cxp, cyp)
-          .lineTo(cxp, cyp - VIADUCT_LIFT_PX)
+          .lineTo(cxp, cyp - lift)
           .stroke({ width: 2.0, color: colStroke, alpha: 0.72 });
         const ins = 0.04;
         g.poly([
           isoX(c.x + ins, c.y + ins),
-          isoY(c.x + ins, c.y + ins) - VIADUCT_LIFT_PX,
+          isoY(c.x + ins, c.y + ins) - lift,
           isoX(c.x + 1 - ins, c.y + ins),
-          isoY(c.x + 1 - ins, c.y + ins) - VIADUCT_LIFT_PX,
+          isoY(c.x + 1 - ins, c.y + ins) - lift,
           isoX(c.x + 1 - ins, c.y + 1 - ins),
-          isoY(c.x + 1 - ins, c.y + 1 - ins) - VIADUCT_LIFT_PX,
+          isoY(c.x + 1 - ins, c.y + 1 - ins) - lift,
           isoX(c.x + ins, c.y + 1 - ins),
-          isoY(c.x + ins, c.y + 1 - ins) - VIADUCT_LIFT_PX,
+          isoY(c.x + ins, c.y + 1 - ins) - lift,
         ])
           .fill({ color: colFill, alpha: c.valid ? 0.34 : 0.42 })
-          .stroke({ width: 2.2, color: colStroke, alpha: 0.96 });
+          .stroke({ width: c.crossing ? 2.8 : 2.2, color: colStroke, alpha: 0.96 });
         continue;
       }
 
-      if (p.kind === 'road' && cellElev === 2) {
+      if (p.kind === 'road' && cellLevel < 0) {
         // Tünel önizlemesi: ayırt edici mor-kehribar tema
         const colFill = c.valid ? 0xa855f7 : ACCENT_CRIMSON;
         const colStroke = c.valid ? ACCENT_AMBER : ACCENT_CRIMSON;
@@ -8955,7 +9129,7 @@ export class ModernRenderer implements IModernRenderer {
     if (pillLabel) {
       const anchorCell = cells[cells.length - 1];
       const ax = isoX(anchorCell.x + 0.5, anchorCell.y + 0.5);
-      const pillLift = p.kind === 'road' && previewRoadElev === 1 ? VIADUCT_LIFT_PX : 0;
+      const pillLift = p.kind === 'road' ? previewMaxLift : 0;
       const ay = isoY(anchorCell.x + 0.5, anchorCell.y + 0.5) - 34 - pillLift;
       const invScale = clamp(1 / this.camera.getZoom(), 0.7, 1.5);
       if (this.previewPillText.text !== pillLabel) {
@@ -8967,10 +9141,10 @@ export class ModernRenderer implements IModernRenderer {
       const ph = this.previewPillText.height + padY * 2;
       const pillBorderCol = !allValid
         ? ACCENT_CRIMSON
-        : p.kind === 'road' && previewRoadElev === 1
-          ? 0x5eead4
-          : p.kind === 'road' && previewRoadElev === 2
-            ? ACCENT_AMBER
+        : p.kind === 'road' && (p.roadLevel ?? 0) !== 0
+          ? roadLevelTint(p.roadLevel ?? 0)
+          : p.kind === 'road' && previewMaxLift > 0
+            ? roadLevelTint(1)
             : ACCENT_SAGE;
 
       this.previewPillBg.clear();
@@ -9494,7 +9668,7 @@ export class ModernRenderer implements IModernRenderer {
       const shimmer = Math.sin(t * 2.4 + x * 0.9 + y * 0.7);
       if (shimmer < 0.2) continue;
 
-      const liftY = roadElev && roadElev[idx] === 1 ? VIADUCT_LIFT_PX : 0;
+      const liftY = roadElev ? roadElevLiftPx(roadElev[idx]) : 0;
       const px = isoX(x + 0.5, y + 0.5);
       const py = isoY(x + 0.5, y + 0.5) - liftY;
       const len = 5 + shimmer * 5;

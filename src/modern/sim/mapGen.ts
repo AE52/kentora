@@ -99,6 +99,8 @@ export function createEmptyModernGrid(unlockAllTiles = false): ModernGrid {
     road: new Uint8Array(len),
     roadDir: new Uint8Array(len),
     roadElev: new Uint8Array(len),
+    roadX: new Uint8Array(len),
+    roadXMeta: new Uint8Array(len),
     zone: new Uint8Array(len),
     powerLine: new Uint8Array(len),
     pipe: new Uint8Array(len),
@@ -158,6 +160,8 @@ function paintRoadSegment(
     }
     grid.road[idx] = code;
     grid.roadDir[idx] = oneWayDir;
+    // Su üstündeki hazır otoyol karoları köprüdür (+1 kot; kıyıda zemine 1 kademe rampa)
+    grid.roadElev[idx] = grid.terrain[idx] === TERRAIN_WATER ? 1 : 0;
     cells.push(idx);
   }
 
@@ -267,6 +271,8 @@ export function hydrateCustomModernMap(
     grid.road = new Uint8Array(cLen);
     grid.roadDir = new Uint8Array(cLen);
     grid.roadElev = new Uint8Array(cLen);
+    grid.roadX = new Uint8Array(cLen);
+    grid.roadXMeta = new Uint8Array(cLen);
     grid.zone = new Uint8Array(cLen);
     grid.powerLine = new Uint8Array(cLen);
     grid.pipe = new Uint8Array(cLen);

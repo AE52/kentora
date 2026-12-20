@@ -10,7 +10,14 @@ export type ModernRoadType =
   | 'highway'
   | 'highway_ramp';
 
-export type ModernRoadElevation = 0 | 1 | 2;
+/** Kot kodu: 0 zemin, 1 = +1, 2 = −1 tünel, 3 = +2, 4 = +3, 5 = +4 (bkz. sim/roadElevation.ts). */
+export type ModernRoadElevation = 0 | 1 | 2 | 3 | 4 | 5;
+
+/** Oyuncu yol inşa seçenekleri: hedef kot (−1..+4) ve otomatik köprü/viyadük/rampa planlaması. */
+export interface ModernRoadBuildOptions {
+  level: number;
+  auto?: boolean;
+}
 
 export const ROAD_ELEV_GROUND: ModernRoadElevation = 0;
 export const ROAD_ELEV_VIADUCT: ModernRoadElevation = 1;
@@ -258,7 +265,9 @@ export interface ModernGrid {
   fertile: Uint8Array;       // 0..255
   road: Uint8Array;          // 0..6
   roadDir: Uint8Array;       // 0:E, 1:S, 2:W, 3:N (tek yönlü yol yönü)
-  roadElev: Uint8Array;      // 0: zemin, 1: viyadük/yükseltilmiş, 2: tünel/yeraltı
+  roadElev: Uint8Array;      // kot kodu: 0 zemin, 1 +1, 2 tünel −1, 3..5 +2..+4
+  roadX: Uint8Array;         // katlı kesişim ikinci yol kodu (0: yok)
+  roadXMeta: Uint8Array;     // ikinci yol: bit0-2 kot kodu, bit3 eksen (0 D-B / 1 K-G), bit4-5 tek yön
   zone: Uint8Array;          // 0..6
   powerLine: Uint8Array;     // 0|1
   pipe: Uint8Array;          // 0|1
@@ -361,6 +370,8 @@ export interface ModernActionResult {
   lineId?: number;
   districtId?: number;
   reason?: string;
+  /** Yol inşasında oluşan köprü / viyadük / tünel / rampa / katlı kesişim karo sayıları. */
+  elevation?: { bridge: number; viaduct: number; tunnel: number; ramp: number; crossing: number };
 }
 
 export interface ModernEducationStats {

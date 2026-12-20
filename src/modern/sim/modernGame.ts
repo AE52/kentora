@@ -46,6 +46,19 @@ import {
   recomputeWaterNetwork,
 } from './networks';
 import {
+  AXIS_EW,
+  AXIS_NS,
+  POWER_MAX_WATER_SPAN,
+  longestWaterSpan,
+  packRoadXMeta,
+  planRoadElevation,
+  roadCellUpkeep,
+  roadElevCode,
+  roadElevLevel,
+  type RoadPlan,
+  type RoadPlanOptions,
+} from './roadElevation';
+import {
   ROAD_CODE_TO_TYPE,
   ROAD_TYPE_TO_CODE,
   TERRAIN_FOREST,
@@ -75,6 +88,7 @@ import {
   type ModernOptions,
   type ModernPolicyId,
   type ModernRoadCurve,
+  type ModernRoadBuildOptions,
   type ModernRoadElevation,
   type ModernRoadType,
   type ModernSeason,
@@ -258,6 +272,8 @@ interface ModernUndoCellDiff {
   road?: number;
   roadDir?: number;
   roadElev?: number;
+  roadX?: number;
+  roadXMeta?: number;
   zone?: number;
   pipe?: number;
   powerLine?: number;
@@ -715,6 +731,8 @@ export class ModernGame {
       if (c.road !== undefined) grid.road[c.idx] = c.road;
       if (c.roadDir !== undefined) grid.roadDir[c.idx] = c.roadDir;
       if (c.roadElev !== undefined) grid.roadElev[c.idx] = c.roadElev;
+      if (c.roadX !== undefined) grid.roadX[c.idx] = c.roadX;
+      if (c.roadXMeta !== undefined) grid.roadXMeta[c.idx] = c.roadXMeta;
       if (c.zone !== undefined) grid.zone[c.idx] = c.zone;
       if (c.pipe !== undefined) grid.pipe[c.idx] = c.pipe;
       if (c.powerLine !== undefined) grid.powerLine[c.idx] = c.powerLine;
@@ -854,11 +872,51 @@ export class ModernGame {
 
   // --- Oyuncu Komutları ---
 
+  /**
+   * Yol güzergâhının kot planını (köprü / viyadük / tünel / rampa / katlı kesişim) ve maliyetini
+   * hesaplar; hiçbir şeyi değiştirmez. Önizleme ve inşa aynı planı kullanır.
+   */
+  planRoadCells(
+    cells: ReadonlyArray<{ x: number; y: number }>,
+    roadType: ModernRoadType,
+    elev?: ModernRoadElevation | ModernRoadBuildOptions,
+  ): RoadPlan & { lockedHits: number; buildingHits: number } {
+    const { grid } = this.state;
+    const { w, occ } = grid;
+    const code = ROAD_TYPE_TO_CODE[roadType];
+    const seen = new Set<number>();
+    const valid: Array<{ x: number; y: number }> = [];
+    let lockedHits = 0;
+    let buildingHits = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const { x, y } = cells[i];
+      if (!this.isCellInBounds(x, y)) continue;
+      if (!this.isCellUnlocked(x, y)) {
+        lockedHits++;
+        continue;
+      }
+      const idx = y * w + x;
+      if (seen.has(idx)) continue;
+      seen.add(idx);
+      if (occ[idx] >= 0) {
+        buildingHits++;
+        continue;
+      }
+      valid.push({ x, y });
+    }
+    const opts: RoadPlanOptions =
+      typeof elev === 'object' && elev !== null
+        ? { baseLevel: elev.level, auto: elev.auto ?? true, ramps: true, strict: true }
+        : { baseLevel: roadElevLevel(elev ?? 0), auto: false, ramps: false, strict: false };
+    const plan = planRoadElevation(grid, valid, roadType, code, opts);
+    return { ...plan, lockedHits, buildingHits };
+  }
+
   placeRoadCells(
     cells: ReadonlyArray<{ x: number; y: number }>,
     roadType: ModernRoadType,
     curve?: { points: ModernCurvePoint[]; oneWayDir?: number; elev?: ModernRoadElevation },
-    elev?: ModernRoadElevation,
+    elev?: ModernRoadElevation | ModernRoadBuildOptions,
   ): ModernActionResult {
     const def = ROAD_CATALOG[roadType];
     if (!def) {
@@ -876,57 +934,22 @@ export class ModernGame {
       return { ok: false, cost: 0, reason: 'Yol çizmek için en az bir karo seçilmelidir.' };
     }
 
-    const rawElev = elev ?? curve?.elev ?? 0;
-    const elevVal: ModernRoadElevation = rawElev === 1 ? 1 : rawElev === 2 ? 2 : 0;
-
     const { grid } = this.state;
-    const { w, terrain, occ, road, roadElev } = grid;
+    const { road, roadElev, roadX, roadXMeta } = grid;
     const code = ROAD_TYPE_TO_CODE[roadType];
 
-    const validIndices: number[] = [];
-    const seen = new Set<number>();
-    let lockedHits = 0;
-    let buildingHits = 0;
-    let totalCost = 0;
-
-    for (let i = 0; i < cells.length; i++) {
-      const { x, y } = cells[i];
-      if (!this.isCellInBounds(x, y)) continue;
-      if (!this.isCellUnlocked(x, y)) {
-        lockedHits++;
-        continue;
-      }
-      const idx = y * w + x;
-      if (seen.has(idx)) continue;
-      seen.add(idx);
-
-      if (occ[idx] >= 0) {
-        buildingHits++;
-        continue;
-      }
-      if (road[idx] === code && roadElev[idx] === elevVal) continue;
-
-      let cellCost = def.cost;
-      if (elevVal === 1) {
-        // Viyadük (yükseltilmiş yol): karo başı +₵50, su ve düz olmayan araziden sorunsuz geçer
-        cellCost = def.cost + 50;
-      } else if (elevVal === 2) {
-        // Tünel (yeraltı): karo başı +₵70, yüksek kaya/tepe ve su altından geçer
-        cellCost = def.cost + 70;
-      } else if (terrain[idx] === TERRAIN_WATER) {
-        cellCost = Math.round(def.cost * 2.5); // otomatik köprü maliyeti
-      } else if (terrain[idx] === TERRAIN_ROCK) {
-        cellCost = Math.round(def.cost * 1.5);
-      }
-      totalCost += cellCost;
-      validIndices.push(idx);
+    const plan = this.planRoadCells(cells, roadType, elev ?? curve?.elev ?? 0);
+    if (!plan.ok) {
+      return { ok: false, cost: plan.cost, reason: plan.reason };
     }
+    const work = plan.cells.filter((c) => !c.skip);
+    const totalCost = plan.cost;
 
-    if (validIndices.length === 0) {
-      if (lockedHits > 0) {
+    if (work.length === 0) {
+      if (plan.lockedHits > 0) {
         return { ok: false, cost: 0, reason: 'Seçili alan kilitli harita karesi içinde kalıyor.' };
       }
-      if (buildingHits > 0) {
+      if (plan.buildingHits > 0) {
         return { ok: false, cost: 0, reason: 'Mevcut binaların üzerine yol çizilemez; önce yıkmalısınız.' };
       }
       return { ok: false, cost: 0, reason: 'Yol inşa edilebilecek uygun yeni karo bulunamadı.' };
@@ -956,18 +979,39 @@ export class ModernGame {
     this.spend(totalCost);
 
     const undoCells: ModernUndoCellDiff[] = [];
-    for (let i = 0; i < validIndices.length; i++) {
-      const idx = validIndices[i];
+    const validIndices: number[] = [];
+    let curveElev: ModernRoadElevation = 0;
+    for (let i = 0; i < work.length; i++) {
+      const c = work[i];
+      const idx = c.idx;
+      validIndices.push(idx);
       undoCells.push({
         idx,
         road: road[idx],
         roadDir: grid.roadDir[idx],
         roadElev: roadElev[idx],
+        roadX: roadX[idx],
+        roadXMeta: roadXMeta[idx],
         zone: grid.zone[idx],
       });
-      road[idx] = code;
-      grid.roadDir[idx] = dirVal;
-      roadElev[idx] = elevVal;
+      const elevCode = roadElevCode(c.level);
+      if (elevCode !== 0 && curveElev === 0) curveElev = elevCode;
+      if (c.layer === 'x') {
+        // Yeni yol farklı kotta üst/alt geçit olarak ikinci katmana yazılır; alttaki yol aynen kalır
+        roadX[idx] = code;
+        roadXMeta[idx] = packRoadXMeta(elevCode, c.axis, dirVal);
+      } else if (c.layer === 'swap') {
+        // Mevcut yükseltilmiş yol ikinci katmana taşınır (kendi ekseni = yeni yola dik), yeni zemin yolu ana katmana
+        roadX[idx] = road[idx];
+        roadXMeta[idx] = packRoadXMeta(roadElev[idx], c.axis === AXIS_EW ? AXIS_NS : AXIS_EW, grid.roadDir[idx]);
+        road[idx] = code;
+        grid.roadDir[idx] = dirVal;
+        roadElev[idx] = elevCode;
+      } else {
+        road[idx] = code;
+        grid.roadDir[idx] = dirVal;
+        roadElev[idx] = elevCode;
+      }
       if (grid.zone[idx] !== 0) {
         grid.zone[idx] = 0;
       }
@@ -988,7 +1032,7 @@ export class ModernGame {
       points,
       cells: validIndices,
       oneWayDir: def.oneWay ? dirVal : undefined,
-      ...(elevVal !== 0 ? { elev: elevVal } : {}),
+      ...(curveElev !== 0 ? { elev: curveElev } : {}),
     });
 
     this.pushUndoEntry({
@@ -1003,7 +1047,22 @@ export class ModernGame {
     recomputeCityFields(this.state);
     this.state.rngState = this.rng.state;
 
-    return { ok: true, cost: totalCost, count: validIndices.length };
+    return {
+      ok: true,
+      cost: totalCost,
+      count: validIndices.length,
+      ...(plan.bridgeCount || plan.viaductCount || plan.tunnelCount || plan.crossingCount
+        ? {
+            elevation: {
+              bridge: plan.bridgeCount,
+              viaduct: plan.viaductCount,
+              tunnel: plan.tunnelCount,
+              ramp: plan.rampCount,
+              crossing: plan.crossingCount,
+            },
+          }
+        : {}),
+    };
   }
 
   upgradeRoadCells(
@@ -1500,6 +1559,21 @@ export class ModernGame {
       valid.push(idx);
     }
 
+    // Direkler suya dikilemez: su üzerindeki direksiz açıklık sınırlıdır (dar nehir/koy geçişi serbest)
+    const pathIdxs: number[] = [];
+    for (let i = 0; i < cells.length; i++) {
+      const { x, y } = cells[i];
+      if (this.isCellInBounds(x, y)) pathIdxs.push(y * w + x);
+    }
+    const waterSpan = longestWaterSpan(grid, pathIdxs);
+    if (waterSpan > POWER_MAX_WATER_SPAN) {
+      return {
+        ok: false,
+        cost: 0,
+        reason: `Su üzerindeki tel açıklığı çok uzun (${waterSpan} karo, en fazla ${POWER_MAX_WATER_SPAN}) — direkler suya dikilemez; hattı daha dar bir geçitten çekin.`,
+      };
+    }
+
     if (valid.length === 0) {
       if (lockedHits > 0) {
         return { ok: false, cost: 0, reason: 'Kilitli harita karesine elektrik hattı çekilemez.' };
@@ -1526,7 +1600,11 @@ export class ModernGame {
       const isFirst = pylonIndices.length === 0;
       const isLast = i === valid.length - 1;
       const spacingOk = i - lastPylonPos >= 3 && valid.length - 1 - i >= 2;
-      if (isFirst || (isLast && i - lastPylonPos >= 2) || spacingOk) {
+      // Su geçişinin iki kıyısına mutlaka direk (tel açıklığı kıyıdan kıyıya)
+      const isBank =
+        (i + 1 < valid.length && terrain[valid[i + 1]] === TERRAIN_WATER) ||
+        (i > 0 && terrain[valid[i - 1]] === TERRAIN_WATER);
+      if (isFirst || (isLast && i - lastPylonPos >= 2) || spacingOk || (isBank && i - lastPylonPos >= 1)) {
         pylonIndices.push(idx);
         lastPylonPos = i;
       }
@@ -1835,6 +1913,8 @@ export class ModernGame {
         road[idx] = 0;
         roadDir[idx] = 0;
         roadElev[idx] = 0;
+        grid.roadX[idx] = 0;
+        grid.roadXMeta[idx] = 0;
         removedRoadIndices.add(idx);
         touched = true;
       }
@@ -3391,10 +3471,9 @@ export class ModernGame {
     // 4. Yol, elektrik hattı ve boru hattı bakımı
     const { road, powerLine, pipe } = s.grid;
     for (let i = 0; i < road.length; i++) {
-      const rc = road[i];
-      if (rc > 0) {
-        const rt = ROAD_CODE_TO_TYPE[rc];
-        if (rt) expense += ROAD_CATALOG[rt].upkeep;
+      if (road[i] > 0) {
+        // Köprü / viyadük / tünel karoları ve katlı kesişimin ikinci yolu daha yüksek bakım ister
+        expense += roadCellUpkeep(s.grid, i);
       }
       if (powerLine[i] === 1 && occ[i] < 0) {
         expense += POWER_LINE_UPKEEP_PER_CELL * 0.25;
@@ -3554,6 +3633,8 @@ export class ModernGame {
         road: uint8ToBase64(g.road),
         roadDir: uint8ToBase64(g.roadDir),
         roadElev: uint8ToBase64(g.roadElev),
+        roadX: uint8ToBase64(g.roadX),
+        roadXMeta: uint8ToBase64(g.roadXMeta),
         zone: uint8ToBase64(g.zone),
         powerLine: uint8ToBase64(g.powerLine),
         pipe: uint8ToBase64(g.pipe),
@@ -3600,6 +3681,8 @@ export class ModernGame {
     grid.road = base64ToUint8(gd.road, len);
     grid.roadDir = base64ToUint8(gd.roadDir, len);
     grid.roadElev = gd.roadElev ? base64ToUint8(gd.roadElev, len) : new Uint8Array(len);
+    grid.roadX = gd.roadX ? base64ToUint8(gd.roadX, len) : new Uint8Array(len);
+    grid.roadXMeta = gd.roadXMeta ? base64ToUint8(gd.roadXMeta, len) : new Uint8Array(len);
     grid.zone = base64ToUint8(gd.zone, len);
     grid.powerLine = base64ToUint8(gd.powerLine, len);
     grid.pipe = base64ToUint8(gd.pipe, len);

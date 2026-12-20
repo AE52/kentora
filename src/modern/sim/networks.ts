@@ -21,6 +21,16 @@ import {
   type ModernPowerBlackout,
   type ModernTransitTransferHub,
 } from './types';
+import {
+  isElevatedRoadCode,
+  roadCodeOnLayer,
+  roadDirOnLayer,
+  roadElevCodeOnLayer,
+  roadElevLevel,
+  roadLayerOnAxis,
+  roadLevelsLinked,
+  roadXAxis,
+} from './roadElevation';
 
 export const POWER_JUMP_RADIUS = 5;
 export const ROAD_POWER_ENTRY_RADIUS = 1;
@@ -1244,7 +1254,7 @@ export function recomputeCityFields(state: ModernCityState): void {
           if (elev === 2) {
             // Tünel: yeraltında olduğu için yüzey gürültüsü 0
             noise[idx] = 0;
-          } else if (elev === 1) {
+          } else if (isElevatedRoadCode(elev)) {
             // Viyadük: yüzey gürültüsünü %15 azaltır
             noise[idx] = clamp100(ROAD_CATALOG[rt].noise * 0.85);
           } else {
@@ -1858,7 +1868,8 @@ export function findSmartRoadPath(
   goal: SmartPathNode,
   maxExpanded = 1800,
 ): SmartPathNode[] | null {
-  const { w, h, road, roadDir, traffic } = grid;
+  const { w, h, road, traffic } = grid;
+  const roadX = (grid as { roadX?: Uint8Array }).roadX;
   const sx = Math.round(start.x);
   const sy = Math.round(start.y);
   const gx = Math.round(goal.x);
@@ -1877,7 +1888,8 @@ export function findSmartRoadPath(
   }
 
   const len = w * h;
-  ensureAstarScratch(len);
+  // Düğüm = karo + katman (0: ana yol, 1: katlı kesişimin ikinci yolu) → 2·len düğüm
+  ensureAstarScratch(len * 2);
   const stamp = astarStamp;
 
   // Kavşak yapılandırmalarını tek seferde integer indeks haritasına al (iç döngüde sıfır string tahsisatı)
@@ -1966,12 +1978,15 @@ export function findSmartRoadPath(
     if (astarClosed[u] === stamp) continue;
     astarClosed[u] = stamp;
 
-    if (u === goalIdx) {
+    const uCell = u >= len ? u - len : u;
+    const uLayer = u >= len ? 1 : 0;
+    if (uCell === goalIdx) {
       const path: SmartPathNode[] = [];
-      let cur = goalIdx;
+      let cur = u;
       while (cur !== -1) {
-        const cx = cur % w;
-        const cy = (cur - cx) / w;
+        const cc = cur >= len ? cur - len : cur;
+        const cx = cc % w;
+        const cy = (cc - cx) / w;
         path.push({ x: cx, y: cy });
         cur = astarParent[cur];
       }
@@ -1984,37 +1999,50 @@ export function findSmartRoadPath(
       return null;
     }
 
-    const ux = u % w;
-    const uy = (u - ux) / w;
-    const uCode = road[u];
+    const ux = uCell % w;
+    const uy = (uCell - ux) / w;
+    const uCode = roadCodeOnLayer(grid, uCell, uLayer);
     const uIsOneWay = uCode === oneWayCode || uCode === rampCode;
-    const uForbidDir = uIsOneWay ? ((roadDir[u] + 2) & 3) : -1;
+    const uForbidDir = uIsOneWay ? ((roadDirOnLayer(grid, uCell, uLayer) + 2) & 3) : -1;
+    const uLevel = roadElevLevel(roadElevCodeOnLayer(grid, uCell, uLayer));
+    // Katlı kesişim karosunda her katman yalnızca kendi ekseninde ilerler
+    const uCross = roadX !== undefined && roadX[uCell] > 0;
+    const uAxisOnly = uCross ? (uLayer === 1 ? roadXAxis(grid.roadXMeta[uCell]) : 1 - roadXAxis(grid.roadXMeta[uCell])) : -1;
     const gU = astarG[u];
 
     for (let d = 0; d < 4; d++) {
       if (d === uForbidDir) continue;
+      const dAxis = d & 1; // 0,2 → D-B ekseni; 1,3 → K-G ekseni
+      if (uAxisOnly >= 0 && dAxis !== uAxisOnly) continue;
 
       const nx = ux + DIR_DX[d];
       const ny = uy + DIR_DY[d];
       if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
 
-      const v = ny * w + nx;
-      const vCode = road[v];
-      if (vCode === 0 || astarClosed[v] === stamp) continue;
+      const vCell = ny * w + nx;
+      const vLayer = roadLayerOnAxis(grid, vCell, dAxis);
+      if (vLayer < 0) continue;
+      const v = vLayer === 1 ? vCell + len : vCell;
+      if (astarClosed[v] === stamp) continue;
+      const vCode = roadCodeOnLayer(grid, vCell, vLayer);
+      if (vCode === 0) continue;
+      // Kot farkı > 1 kademe: bağlantı yok (viyadük yanından geçen zemin yolu)
+      const vLevel = roadElevLevel(roadElevCodeOnLayer(grid, vCell, vLayer));
+      if (vLevel !== uLevel && !roadLevelsLinked(uLevel, grid.height[uCell], vLevel, grid.height[vCell])) continue;
 
       // Tek yönlü karoya ters yönden giriş kesin yasak
-      if ((vCode === oneWayCode || vCode === rampCode) && d === ((roadDir[v] + 2) & 3)) {
+      if ((vCode === oneWayCode || vCode === rampCode) && d === ((roadDirOnLayer(grid, vCell, vLayer) + 2) & 3)) {
         continue;
       }
 
       let stepCost = vCode < ROAD_BASE_STEP_COST.length ? ROAD_BASE_STEP_COST[vCode] : 1.0;
-      const tVal = traffic[v];
+      const tVal = traffic[vCell];
       if (tVal > 0) {
         stepCost += (tVal / 255) * 2.8;
       }
 
       if (intersectionMap !== null) {
-        const cfg = intersectionMap.get(v);
+        const cfg = vLayer === 0 ? intersectionMap.get(vCell) : undefined;
         if (cfg) {
           if (cfg.mode === 'roundabout') stepCost -= 0.12;
           if (cfg.laneMode === 'thru_priority') stepCost -= 0.08;
@@ -2023,10 +2051,10 @@ export function findSmartRoadPath(
 
       if (tVal >= ASTAR_CONGESTED_JUNCTION_THRESHOLD) {
         let deg = 0;
-        if (nx > 0 && road[v - 1] > 0) deg++;
-        if (nx + 1 < w && road[v + 1] > 0) deg++;
-        if (ny > 0 && road[v - w] > 0) deg++;
-        if (ny + 1 < h && road[v + w] > 0) deg++;
+        if (nx > 0 && road[vCell - 1] > 0) deg++;
+        if (nx + 1 < w && road[vCell + 1] > 0) deg++;
+        if (ny > 0 && road[vCell - w] > 0) deg++;
+        if (ny + 1 < h && road[vCell + w] > 0) deg++;
         if (deg >= 3) {
           stepCost += 0.35;
         }

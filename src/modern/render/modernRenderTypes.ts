@@ -10,6 +10,9 @@ export interface ModernPreviewCell {
   y: number;
   valid: boolean;
   reason?: string;
+  /** Yol önizlemesi: planlanan kot (−1 tünel … +4) ve katlı geçit karosu. */
+  level?: number;
+  crossing?: boolean;
 }
 
 export interface ModernPreviewState {
@@ -26,6 +29,8 @@ export interface ModernPreviewState {
   serviceRadius?: number;
   /** Eğri önizleme kontrol noktası (varsa). */
   controlPoint?: { x: number; y: number } | null;
+  /** Yol aracının seçili hedef kotu (−1 tünel … +4). */
+  roadLevel?: number;
 }
 
 export interface ModernFollowedVehicle {

@@ -20,6 +20,7 @@ import {
   PIPE_COST_PER_CELL,
   POLICY_LIST,
   POWER_LINE_COST_PER_CELL,
+  ROAD_CATALOG,
   ROAD_LIST,
   SPECIALIZATION_CATALOG,
   SPECIALIZATION_LIST,
@@ -31,6 +32,15 @@ import {
 } from '../sim/catalog';
 import { deleteCustomMap, loadCustomMaps } from '../sim/modernGame';
 import { POWER_TIER_LABELS } from '../sim/networks';
+import {
+  POWER_MAX_WATER_SPAN,
+  ROAD_LEVEL_MAX,
+  ROAD_LEVEL_MIN,
+  roadCellBuildCost,
+  roadCellUpkeepMult,
+  roadLevelLabel,
+} from '../sim/roadElevation';
+import { TERRAIN_GRASS, TERRAIN_WATER } from '../sim/types';
 import type {
   ModernAlertKind,
   ModernBuilding,
@@ -43,7 +53,6 @@ import type {
   ModernMapId,
   ModernOverlay,
   ModernPowerBlackout,
-  ModernRoadElevation,
   ModernSeason,
   ModernServiceBudgetKey,
   ModernTerraformMode,
@@ -3066,12 +3075,28 @@ function ModernSubTray() {
         : t.kind === 'road_flip'
           ? 'flip'
           : (t.roadDrawMode ?? modernCtl.roadDrawMode);
-    const activeElev = modernCtl.roadElev;
-    const elevExtra = t.kind === 'road' ? (activeElev === 1 ? 50 : activeElev === 2 ? 70 : 0) : 0;
-    const elevOptions: readonly { elev: ModernRoadElevation; label: string; title: string }[] = [
-      { elev: 0, label: 'Zemin', title: 'Zemin seviyesi yol (PageUp / PageDown)' },
-      { elev: 1, label: '🌉 Viyadük', title: 'Yükseltilmiş viyadük (+₵50/karo · PageUp / PageDown)' },
-      { elev: 2, label: '🚇 Tünel', title: 'Yeraltı tüneli (+₵70/karo · Yeraltı görünümü · PageUp / PageDown)' },
+    const activeLevel = modernCtl.roadLevel;
+    const isRoadTool = t.kind === 'road';
+    const selDef = ROAD_CATALOG[modernCtl.selectedRoadType];
+    const levelExtra = (lvl: number): number => roadCellBuildCost(selDef.cost, lvl, TERRAIN_GRASS) - selDef.cost;
+    const elevExtra = isRoadTool ? levelExtra(activeLevel) : 0;
+    const levelTitle = (lvl: number): string => {
+      if (lvl === 0) {
+        return (
+          `Zemin yolu — su üstü otomatik köprü (${selDef.shortName}: ₵${roadCellBuildCost(selDef.cost, 1, TERRAIN_WATER)}/karo, bakım ×3), ` +
+          'dik yamaçta otomatik viyadük, kot değişiminde otomatik rampa · PageUp / PageDown'
+        );
+      }
+      if (lvl < 0) {
+        return `Tünel −1 · +₵${levelExtra(-1)}/karo (${selDef.shortName}: ₵${selDef.cost + levelExtra(-1)}/karo) · bakım ×${roadCellUpkeepMult(-1, false)} · yollar ve suyun altından geçer, ağızlar otomatik · PageDown`;
+      }
+      return `Yükseltilmiş +${lvl} · +₵${levelExtra(lvl)}/karo (${selDef.shortName}: ₵${selDef.cost + levelExtra(lvl)}/karo) · bakım ×${roadCellUpkeepMult(lvl, false)} · altındaki yollarla kavşak yapmaz, uçlarda otomatik rampa · PageUp`;
+    };
+    const elevPresets: readonly { level: number; label: string }[] = [
+      { level: -1, label: '🚇 Tünel' },
+      { level: 0, label: 'Zemin' },
+      { level: 1, label: '🌉 +1' },
+      { level: 2, label: '+2' },
     ];
     return (
       <div class="mod-subtray">
@@ -3112,19 +3137,47 @@ function ModernSubTray() {
           </div>
         </div>
 
-        <div class="mod-submodes mod-elev-modes" role="group" aria-label="Yol Seviyesi">
-          <span class="mod-elev-label">Kot · PgUp/Dn</span>
+        <div class="mod-submodes mod-elev-modes" role="group" aria-label="Yol Kotu">
+          <span class="mod-elev-label">Kot · PgUp/PgDn</span>
+          <div class="mod-submode-row mod-elev-stepper">
+            <button
+              type="button"
+              class="mod-submode-btn mod-elev-btn mod-elev-step"
+              title={`Kotu düşür (PageDown) — ${levelTitle(Math.max(ROAD_LEVEL_MIN, activeLevel - 1))}`}
+              disabled={activeLevel <= ROAD_LEVEL_MIN}
+              onClick={() => modernCtl.stepRoadLevel(-1)}
+            >
+              ▼
+            </button>
+            <span
+              class={
+                'mod-elev-value' +
+                (activeLevel > 0 ? ' up' : activeLevel < 0 ? ' down' : '') +
+                (isRoadTool ? ' active' : '')
+              }
+              title={levelTitle(activeLevel)}
+            >
+              {activeLevel > 0 ? `+${activeLevel}` : activeLevel < 0 ? '−1' : '0'}
+              <small>{roadLevelLabel(activeLevel).replace(/ [+−]\d$/, '')}</small>
+            </span>
+            <button
+              type="button"
+              class="mod-submode-btn mod-elev-btn mod-elev-step"
+              title={`Kotu yükselt (PageUp) — ${levelTitle(Math.min(ROAD_LEVEL_MAX, activeLevel + 1))}`}
+              disabled={activeLevel >= ROAD_LEVEL_MAX}
+              onClick={() => modernCtl.stepRoadLevel(1)}
+            >
+              ▲
+            </button>
+          </div>
           <div class="mod-submode-row">
-            {elevOptions.map((opt) => (
+            {elevPresets.map((opt) => (
               <button
-                key={opt.elev}
+                key={opt.level}
                 type="button"
-                class={
-                  'mod-submode-btn mod-elev-btn' +
-                  (t.kind === 'road' && activeElev === opt.elev ? ' active' : '')
-                }
-                title={opt.title}
-                onClick={() => modernCtl.setRoadElev(opt.elev)}
+                class={'mod-submode-btn mod-elev-btn' + (isRoadTool && activeLevel === opt.level ? ' active' : '')}
+                title={levelTitle(opt.level)}
+                onClick={() => modernCtl.setRoadLevel(opt.level)}
               >
                 {opt.label}
               </button>
@@ -3278,7 +3331,11 @@ function ModernSubTray() {
               key={id}
               type="button"
               class={'mod-item-card' + (active ? ' active' : '') + (locked ? ' locked' : '')}
-              title={def.description}
+              title={
+                isPylon
+                  ? `${def.description} Direkler araziye dikilir; bina, imar ve su üstüne konmaz — en fazla ${POWER_MAX_WATER_SPAN} karo su açıklığı tel ile geçilir. Yollar boyunca yeraltı sokak kablosu elektriği zaten taşır.`
+                  : def.description
+              }
               onClick={() => modernCtl.selectBuilding(id)}
             >
               <div class="mod-item-thumb">

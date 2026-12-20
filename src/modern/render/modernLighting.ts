@@ -416,7 +416,7 @@ export function planStreetLamps(
         s.armRight = (cx - cy) > (s.gx - s.gy);
         s.kind = info.highway ? 'highway' : 'street';
         s.junction = deg >= 3;
-        s.elevated = elev === 1;
+        s.elevated = elev === 1 || elev >= 3; // +1..+4 yükseltilmiş kot
         s.cellX = x;
         s.cellY = y;
         s.seed = seed;
@@ -444,7 +444,7 @@ export function planStreetLamps(
         }
         s.armRight = (cx - cy) > (s.gx - s.gy);
         s.kind = kind;
-        s.elevated = elev === 1;
+        s.elevated = elev === 1 || elev >= 3; // +1..+4 yükseltilmiş kot
         s.cellX = x;
         s.cellY = y;
         s.seed = hash3(x, y, 911 + side);
@@ -469,7 +469,7 @@ export function planStreetLamps(
         }
         s.armRight = true;
         s.kind = 'median';
-        s.elevated = elev === 1;
+        s.elevated = elev === 1 || elev >= 3; // +1..+4 yükseltilmiş kot
         s.cellX = x;
         s.cellY = y;
         s.seed = seed;

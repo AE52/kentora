@@ -30,6 +30,7 @@ import {
   TERRAIN_ROCK,
   TERRAIN_WATER,
   ZONE_TYPE_TO_CODE,
+  type ModernActionResult,
   type ModernBuilding,
   type ModernCitizenPost,
   type ModernCustomMapData,
@@ -53,6 +54,16 @@ import {
   type ModernWeatherCondition,
   type ModernZoneType,
 } from './sim/types';
+import {
+  POWER_MAX_WATER_SPAN,
+  ROAD_LEVEL_MAX,
+  ROAD_LEVEL_MIN,
+  longestWaterSpan,
+  roadElevCode,
+  roadElevLevel,
+  roadLevelLabel,
+  type RoadPlanCell,
+} from './sim/roadElevation';
 
 export type ModernToolKind =
   | 'inspect'
@@ -270,7 +281,8 @@ export class ModernController {
   activeCategory: ModernToolbarCategory | null = null;
   selectedRoadType: ModernRoadType = 'road_2l';
   roadDrawMode: ModernRoadDrawMode = 'straight';
-  roadElev: ModernRoadElevation = 0;
+  /** Yol inşa kotu: −1 tünel, 0 zemin (otomatik köprü/viyadük), +1..+4 yükseltilmiş. */
+  roadLevel = 0;
   selectedZoneType: ModernZoneType = 'res_low';
   zoneDrawMode: ModernZoneDrawMode = 'brush';
   selectedTerraformMode: ModernTerraformMode = 'raise';
@@ -666,7 +678,7 @@ export class ModernController {
       ? { kind: 'terraform', terraformMode: this.selectedTerraformMode }
       : { kind: 'inspect' };
     this.activeCategory = null;
-    this.roadElev = 0;
+    this.roadLevel = 0;
     this.overlay = 'none';
     this.autoOverlay = null;
     this.drawer = 'none';
@@ -775,7 +787,7 @@ export class ModernController {
     this.drawer = 'none';
     this.overlayMenuOpen = false;
     this.activeCategory = null;
-    this.roadElev = 0;
+    this.roadLevel = 0;
     this.hudHidden = false;
   }
 
@@ -1636,10 +1648,24 @@ export class ModernController {
     }
   }
 
+  /** Geriye uyum: kot kodu (0 zemin, 1 +1, 2 tünel, 3..5 +2..+4). */
+  get roadElev(): ModernRoadElevation {
+    return roadElevCode(this.roadLevel);
+  }
+
   setRoadElev(elev: ModernRoadElevation): void {
-    const next: ModernRoadElevation = elev === 1 ? 1 : elev === 2 ? 2 : 0;
+    this.setRoadLevel(roadElevLevel(elev));
+  }
+
+  /** PageUp / PageDown ve ▲/▼ düğmeleri: kotu bir kademe değiştir (−1 tünel … +4). */
+  stepRoadLevel(delta: number): void {
+    this.setRoadLevel(this.roadLevel + delta);
+  }
+
+  setRoadLevel(level: number): void {
+    const next = Math.max(ROAD_LEVEL_MIN, Math.min(ROAD_LEVEL_MAX, Math.round(level)));
     modernSound.play('click');
-    this.roadElev = next;
+    this.roadLevel = next;
     if (this.tool.kind !== 'road') {
       if (!this.mapEditorMode) {
         this.activeCategory = 'roads';
@@ -1754,7 +1780,7 @@ export class ModernController {
       this.tool.kind === 'pipe' ||
       this.overlay === 'water' ||
       (this.tool.kind === 'transit_line' && this.tool.transitKind === 'metro') ||
-      (this.tool.kind === 'road' && this.roadElev === 2);
+      (this.tool.kind === 'road' && this.roadLevel < 0);
     this.renderer.setUndergroundMode(underground);
     this.renderer.setTileBuyMode(this.tool.kind === 'tile_buy');
   }
@@ -1820,12 +1846,10 @@ export class ModernController {
       this.toggleHudHidden();
     } else if (e.key === 'PageUp' && this.tool.kind === 'road') {
       e.preventDefault();
-      const next = ((this.roadElev + 1) % 3) as ModernRoadElevation;
-      this.setRoadElev(next);
+      this.stepRoadLevel(1);
     } else if (e.key === 'PageDown' && this.tool.kind === 'road') {
       e.preventDefault();
-      const next = ((this.roadElev + 2) % 3) as ModernRoadElevation;
-      this.setRoadElev(next);
+      this.stepRoadLevel(-1);
     } else if (e.key === 'Enter' && this.tool.kind === 'transit_line' && this.transitStops.length >= 2) {
       e.preventDefault();
       this.finishTransitLine();
@@ -2149,10 +2173,14 @@ export class ModernController {
     const [p0, p1] = this.curvePoints;
     const p2 = pt;
     const cells = rasterQuadraticBezier(p0, p1, p2);
-    const res = g.placeRoadCells(cells, rType, { points: [p0, p1, p2], elev: this.roadElev }, this.roadElev);
+    const res = g.placeRoadCells(cells, rType, { points: [p0, p1, p2], elev: this.roadElev }, {
+      level: this.roadLevel,
+      auto: true,
+    });
     this.curvePoints = [];
     if (res.ok) {
       modernSound.play('road');
+      this.toastRoadElevation(res);
       this.renderer?.markDirty();
       this.updateHoverPreview(pt);
       this.emit();
@@ -2299,9 +2327,13 @@ export class ModernController {
           cells = rasterLine4(start.x, start.y, end.x, end.y);
           points = [start, end];
         }
-        const res = g.placeRoadCells(cells, rType, { points, elev: this.roadElev }, this.roadElev);
+        const res = g.placeRoadCells(cells, rType, { points, elev: this.roadElev }, {
+          level: this.roadLevel,
+          auto: true,
+        });
         if (res.ok) {
           modernSound.play('road');
+          this.toastRoadElevation(res);
           this.renderer?.markDirty();
         } else {
           modernSound.play('error');
@@ -2570,58 +2602,68 @@ export class ModernController {
   ): ModernPreviewState {
     const g = this.game!;
     const def = ROAD_CATALOG[roadType];
-    const code = ROAD_TYPE_TO_CODE[roadType];
-    const elev = this.roadElev;
-    const { w, terrain, occ, road, roadElev } = g.state.grid;
+    const level = this.roadLevel;
+    const { w, occ } = g.state.grid;
     const unlocked = g.isMilestoneUnlocked(def.unlockMilestone);
     const lockReason = !unlocked
       ? `${def.name} için ${MODERN_MILESTONES[def.unlockMilestone].pop.toLocaleString('tr-TR')} nüfus gereklidir.`
       : undefined;
 
+    // Önizleme ve inşa aynı kot planını kullanır (köprü / viyadük / tünel / rampa / katlı kesişim)
+    const plan = unlocked ? g.planRoadCells(pts, roadType, { level, auto: true }) : null;
+    const planByIdx = new Map<number, RoadPlanCell>();
+    if (plan) for (const pc of plan.cells) planByIdx.set(pc.idx, pc);
+
     const cells: ModernPreviewCell[] = [];
-    let cost = 0;
-    let firstInvalid: string | undefined = lockReason;
-    let validNew = 0;
+    let firstInvalid: string | undefined = lockReason ?? (plan && !plan.ok ? plan.reason : undefined);
 
     for (const { x, y } of pts) {
       if (!g.isCellInBounds(x, y)) continue;
       if (!unlocked) {
-        cells.push({ x, y, valid: false, reason: lockReason });
+        cells.push({ x, y, valid: false, reason: lockReason, level });
         continue;
       }
       if (!g.isCellUnlocked(x, y)) {
         const r = 'Kilitli harita karesi içinde kalıyor.';
         firstInvalid ??= r;
-        cells.push({ x, y, valid: false, reason: r });
+        cells.push({ x, y, valid: false, reason: r, level });
         continue;
       }
       const idx = y * w + x;
       if (occ[idx] >= 0) {
         const r = 'Mevcut bina üzerine yol çizilemez; önce yıkmalısınız.';
         firstInvalid ??= r;
-        cells.push({ x, y, valid: false, reason: r });
+        cells.push({ x, y, valid: false, reason: r, level });
         continue;
       }
-      if (road[idx] === code && roadElev[idx] === elev) {
-        cells.push({ x, y, valid: true });
-        continue;
-      }
-      let cellCost = def.cost;
-      if (elev === 1) cellCost = def.cost + 50;
-      else if (elev === 2) cellCost = def.cost + 70;
-      else if (terrain[idx] === TERRAIN_WATER) cellCost = Math.round(def.cost * 2.5);
-      else if (terrain[idx] === TERRAIN_ROCK) cellCost = Math.round(def.cost * 1.5);
-      cost += cellCost;
-      validNew++;
-      cells.push({ x, y, valid: true });
+      const pc = planByIdx.get(idx);
+      cells.push({
+        x,
+        y,
+        valid: !!plan && plan.ok,
+        reason: plan && !plan.ok ? plan.reason : undefined,
+        level: pc ? pc.level : level,
+        crossing: pc?.crossing,
+      });
     }
 
-    if (!g.state.options.unlimitedMoney && cost > g.state.money) {
+    const cost = plan ? plan.cost : 0;
+    const validNew = plan ? plan.newCount : 0;
+    if (plan && plan.ok && !g.state.options.unlimitedMoney && cost > g.state.money) {
       firstInvalid = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
       for (const c of cells) c.valid = false;
     }
 
-    const elevLabel = elev === 1 ? 'Viyadük' : elev === 2 ? 'Tünel' : '';
+    // Etiket: hedef kot + otomatik yapılar
+    const parts: string[] = [];
+    if (level !== 0) parts.push(roadLevelLabel(level));
+    if (plan && plan.ok) {
+      if (plan.bridgeCount > 0) parts.push(`${plan.bridgeCount} köprü`);
+      if (level === 0 && plan.viaductCount > 0) parts.push(`${plan.viaductCount} viyadük`);
+      if (plan.rampCount > 0) parts.push(`${plan.rampCount} rampa`);
+      if (plan.crossingCount > 0) parts.push(`${plan.crossingCount} katlı geçit`);
+    }
+    const elevLabel = parts.join(' · ');
     const label = overrideLabel
       ? elevLabel
         ? `${overrideLabel} · ${elevLabel}`
@@ -2638,7 +2680,22 @@ export class ModernController {
       controlPoint,
       label,
       invalidReason: firstInvalid,
+      roadLevel: level,
     };
+  }
+
+  private toastRoadElevation(res: ModernActionResult): void {
+    const e = res.elevation;
+    if (!e) return;
+    const parts: string[] = [];
+    if (e.bridge > 0) parts.push(`${e.bridge} karo köprü`);
+    if (e.viaduct > 0) parts.push(`${e.viaduct} karo viyadük`);
+    if (e.tunnel > 0) parts.push(`${e.tunnel} karo tünel`);
+    if (e.ramp > 0) parts.push(`${e.ramp} rampa`);
+    if (e.crossing > 0) parts.push(`${e.crossing} katlı geçit (kavşaksız)`);
+    if (parts.length > 0) {
+      this.toast(`${parts.join(' · ')} inşa edildi (−${res.cost.toLocaleString('tr-TR')} ₵).`, 'ok');
+    }
   }
 
   private buildUpgradePreview(pts: GridPt[], roadType: ModernRoadType): ModernPreviewState {
@@ -3070,6 +3127,15 @@ export class ModernController {
       cells.push({ x, y, valid: true });
     }
 
+    // Direkler suya dikilemez: su üzerindeki tel açıklığı sınırlı
+    const pathIdxs: number[] = [];
+    for (const { x, y } of pts) if (g.isCellInBounds(x, y)) pathIdxs.push(y * w + x);
+    const waterSpan = longestWaterSpan(g.state.grid, pathIdxs);
+    if (waterSpan > POWER_MAX_WATER_SPAN) {
+      firstInvalid = `Su üzerindeki tel açıklığı çok uzun (${waterSpan} karo, en fazla ${POWER_MAX_WATER_SPAN}) — direkler suya dikilemez.`;
+      for (const c of cells) c.valid = false;
+    }
+
     let pylonCount = 0;
     let lastPylonPos = -99;
     for (let i = 0; i < validIndices.length; i++) {
@@ -3079,7 +3145,10 @@ export class ModernController {
       const isFirst = pylonCount === 0;
       const isLast = i === validIndices.length - 1;
       const spacingOk = i - lastPylonPos >= 3 && validIndices.length - 1 - i >= 2;
-      if (isFirst || (isLast && i - lastPylonPos >= 2) || spacingOk) {
+      const isBank =
+        (i + 1 < validIndices.length && terrain[validIndices[i + 1]] === TERRAIN_WATER) ||
+        (i > 0 && terrain[validIndices[i - 1]] === TERRAIN_WATER);
+      if (isFirst || (isLast && i - lastPylonPos >= 2) || spacingOk || (isBank && i - lastPylonPos >= 1)) {
         pylonCount++;
         lastPylonPos = i;
       }
@@ -3099,7 +3168,10 @@ export class ModernController {
       kind: 'power_line',
       cells,
       cost,
-      label: `Elektrik Hattı · ${pylonCount} direk · ${validIndices.length} karo`,
+      label:
+        waterSpan > 0 && waterSpan <= POWER_MAX_WATER_SPAN
+          ? `Elektrik Hattı · ${pylonCount} direk · ${validIndices.length} karo · ${waterSpan} karo su açıklığı`
+          : `Elektrik Hattı · ${pylonCount} direk · ${validIndices.length} karo`,
       invalidReason: validIndices.length === 0 ? (firstInvalid ?? 'Hat eklenecek yeni karo yok.') : firstInvalid,
     };
   }
