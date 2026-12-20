@@ -1,6 +1,6 @@
 {
   "note": "scripts/export-kentora.mjs tarafından üretildi; bu listedeki dosyalar her dışa aktarımda yenilenir.",
-  "sourceCommit": "1136a94",
+  "sourceCommit": "4960010",
   "files": [
     ".github/workflows/pages.yml",
     ".gitignore",
@@ -164,6 +164,7 @@
     "src/shell/shell.css",
     "src/sim/rng.ts",
     "tests/modernElevation.test.ts",
+    "tests/modernGrowth.test.ts",
     "tests/modernLighting.test.ts",
     "tests/modernPower.test.ts",
     "tests/modernSim.test.ts",

@@ -128,6 +128,7 @@ import {
   type ModernTransitLine,
   type ModernWeatherCondition,
   type ModernWeatherState,
+  type ModernZoneGrowth,
   type ModernZoneType,
 } from './types';
 
@@ -3038,12 +3039,43 @@ export class ModernGame {
     return this.state.demand[key];
   }
 
+  /** Boş imarlı karoları tarayıp büyümeyi neyin engellediğini özetler (UI uyarı şeridi için). */
+  private computeZoneGrowth(): void {
+    const s = this.state;
+    const { zone, occ, powered, watered, sewaged } = s.grid;
+    const g: ModernZoneGrowth = { empty: 0, ready: 0, noPower: 0, noWater: 0, noSewage: 0, lowDemand: [] };
+    const seenKeys = new Set<string>();
+    const cells = this.zonedCells;
+    for (let i = 0; i < cells.length; i++) {
+      const idx = cells[i];
+      const zc = zone[idx];
+      if (zc === 0 || occ[idx] >= 0) continue;
+      g.empty++;
+      const zType = ZONE_CODE_TO_TYPE[zc];
+      if (zType !== 'none') seenKeys.add(ZONE_CATALOG[zType].taxKey);
+      const p = powered[idx] !== 0;
+      const wt = watered[idx] !== 0;
+      if (!p) g.noPower++;
+      if (!wt) g.noWater++;
+      if (sewaged[idx] === 0) g.noSewage++;
+      if (p && wt) g.ready++;
+    }
+    for (const k of seenKeys) {
+      const key = k as 'res' | 'com' | 'ind' | 'office';
+      if ((s.demand[key] ?? 0) < 18) g.lowDemand.push(key);
+    }
+    s.zoneGrowth = g;
+  }
+
   private trySpawnZonedBuildings(): void {
+    this.computeZoneGrowth();
     const candidates = this.zonedCells;
     if (candidates.length === 0) return;
 
     const { grid } = this.state;
-    const { w, h, zone, occ, powered, watered, sewaged, road, terrain } = grid;
+    // Kanalizasyon bina kurulmasının ön şartı değildir: elektrik + su yeterlidir.
+    // Kanalizasyonsuz binalar mutsuzluk ve uyarı alır, 1. seviyeden yukarı çıkamaz.
+    const { w, h, zone, occ, powered, watered, road, terrain } = grid;
 
     // En fazla 3 bina/gün doğuşu — hızlı ve canlı şehir büyümesi
     const maxSpawns = 3;
@@ -3055,7 +3087,7 @@ export class ModernGame {
       if (occ[idx] >= 0) continue;
       const zCode = zone[idx];
       if (zCode === 0) continue;
-      if (powered[idx] === 0 || watered[idx] === 0 || sewaged[idx] === 0) continue;
+      if (powered[idx] === 0 || watered[idx] === 0) continue;
 
       const zType = ZONE_CODE_TO_TYPE[zCode];
       if (zType === 'none') continue;
@@ -3083,8 +3115,7 @@ export class ModernGame {
               road[ci] > 0 ||
               terrain[ci] === TERRAIN_WATER ||
               powered[ci] === 0 ||
-              watered[ci] === 0 ||
-              sewaged[ci] === 0
+              watered[ci] === 0
             ) {
               fits = false;
               break;
@@ -3253,6 +3284,8 @@ export class ModernGame {
       const specDef = hasSpecs ? getBuildingSpecializationDef(s, b, scratchDailyDistrictSpecs) : null;
 
       const utilitiesOk = b.powered && b.watered && b.sewaged;
+      // Yerleşim için elektrik + su yeter; kanalizasyon seviye atlamak için gerekir.
+      const basicUtilitiesOk = b.powered && b.watered;
 
       // Yüksek yoğunluk / yeni imar türü hızlı yerinde dönüşümü
       if (b.redevelopTargetZone) {
@@ -3356,7 +3389,7 @@ export class ModernGame {
       setAlert(b, 'unhappy', b.happiness < 35);
 
       // Doluluk (sakin / çalışan) değişimi
-      if (utilitiesOk && b.happiness >= 30) {
+      if (basicUtilitiesOk && b.happiness >= 30) {
         b.abandonDays = 0;
         if (b.maxOccupants > 0 && b.occupants < b.maxOccupants) {
           b.occupants = Math.min(b.maxOccupants, b.occupants + Math.max(1, Math.ceil(b.maxOccupants * 0.22)));

@@ -996,7 +996,6 @@ function ModernTopBar() {
         ? 100
         : 0
       : Math.min(100, Math.round((s.sewageCapM3 / s.sewageUseM3) * 100));
-  const hydroPct = Math.min(waterPct, sewagePct);
   const waterDeficit = s.waterUseM3 > 0 && (waterPct < 95 || s.waterUseM3 > s.waterProdM3);
   const sewageDeficit = s.sewageUseM3 > 0 && (sewagePct < 95 || s.sewageUseM3 > s.sewageCapM3);
   const hydroDeficit = waterDeficit || sewageDeficit;
@@ -1116,10 +1115,19 @@ function ModernTopBar() {
           <span
             class={
               'mod-metric-val ' +
-              (hydroDeficit || hydroPct < 80 ? 'mod-neg' : hydroPct < 98 ? 'mod-warn' : 'mod-sky')
+              (waterPct < 80 ? 'mod-neg' : waterPct < 98 ? 'mod-warn' : 'mod-sky')
             }
           >
-            %{hydroPct}
+            %{waterPct}
+          </span>
+          <span>🚰</span>
+          <span
+            class={
+              'mod-metric-val ' +
+              (sewagePct < 80 ? 'mod-neg' : sewagePct < 98 ? 'mod-warn' : 'mod-sky')
+            }
+          >
+            %{sewagePct}
           </span>
         </div>
 
@@ -1405,7 +1413,6 @@ function ModernUtilityCrisisBanner() {
         ? 100
         : 0
       : Math.min(100, Math.round((s.sewageCapM3 / s.sewageUseM3) * 100));
-  const hydroPct = Math.min(waterPct, sewagePct);
   const waterDeficit = s.waterUseM3 > 0 && (waterPct < 95 || s.waterUseM3 > s.waterProdM3);
   const sewageDeficit = s.sewageUseM3 > 0 && (sewagePct < 95 || s.sewageUseM3 > s.sewageCapM3);
   const hydroDeficit = waterDeficit || sewageDeficit;
@@ -1418,7 +1425,7 @@ function ModernUtilityCrisisBanner() {
   const blackoutShort = powerBlackoutShort(s);
   const blackoutCount = s.powerBlackout?.buildings ?? 0;
   if (showPower && showWater) {
-    text = `⚡ Elektrik (${Math.round(s.powerProdMW)}/${Math.round(s.powerUseMW)} MW${blackoutCount > 0 ? `, ${fmtNum(blackoutCount)} bina dönüşümlü kesintide` : ''}) · 💧 Su/Atık (%${hydroPct}) açığı — Altyapı kapasitesini artırın`;
+    text = `⚡ Elektrik (${Math.round(s.powerProdMW)}/${Math.round(s.powerUseMW)} MW${blackoutCount > 0 ? `, ${fmtNum(blackoutCount)} bina dönüşümlü kesintide` : ''}) · ${waterDeficit ? `💧 Su %${waterPct}` : ''}${waterDeficit && sewageDeficit ? ' · ' : ''}${sewageDeficit ? `🚰 Kanalizasyon %${sewagePct}` : ''} açığı — Altyapı kapasitesini artırın`;
   } else if (showPower) {
     text = blackoutShort
       ? `⚡ Elektrik açığı (${Math.round(s.powerProdMW)}/${Math.round(s.powerUseMW)} MW) · Dönüşümlü kesinti: ${blackoutShort} — Santral ekleyin`
@@ -1485,6 +1492,59 @@ function ModernUtilityCrisisBanner() {
   );
 }
 
+let growthHintDismissedTick = -1;
+
+/** İmarlı alan var ama hiçbir karoda bina kurulamıyorsa eksikleri madde madde gösterir. */
+function ModernGrowthHint() {
+  const s = modernCtl.game?.state;
+  const g = s?.zoneGrowth;
+  if (!s || !g) return null;
+  const item = (ok: boolean, label: string, detail: string, kind?: 'power' | 'water') => (
+    <span class={'mod-growth-item ' + (ok ? 'ok' : 'missing')}>
+      {ok ? '✓' : '✗'} {label}
+      {!ok && detail && <small> ({detail})</small>}
+      {!ok && kind && (
+        <button
+          type="button"
+          class="mod-crisis-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            modernCtl.focusUtilityCrisis(kind);
+          }}
+        >
+          Kur
+        </button>
+      )}
+    </span>
+  );
+  const sewageCount = g.noSewage;
+  return (
+    <div class="mod-crisis-strip mod-growth-hint" role="status">
+      <span class="mod-crisis-text">
+        🏗️ İmarlı alanda inşaat başlamıyor. Gerekenler:
+      </span>
+      <div class="mod-crisis-actions mod-growth-items">
+        {item(true, 'Yol + imar', '')}
+        {item(g.noPower === 0, 'Elektrik', `${fmtNum(g.noPower)} karo`, 'power')}
+        {item(g.noWater === 0, 'Su', `${fmtNum(g.noWater)} karo`, 'water')}
+        {item(sewageCount === 0, 'Kanalizasyon (gelişim için)', '', 'water')}
+        <button
+          type="button"
+          class="mod-crisis-close"
+          title="İpucunu bir süre gizle"
+          onClick={(e) => {
+            e.stopPropagation();
+            growthHintDismissedTick = s.tick;
+            modernCtl.emit();
+          }}
+        >
+          ×
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function ModernTopBannerStack() {
   const s = modernCtl.game?.state;
   const hasDisaster = Boolean(s?.activeDisaster) && !modernCtl.mapEditorMode;
@@ -1504,7 +1564,15 @@ function ModernTopBannerStack() {
     ((powerDeficit && !modernCtl.utilityCrisisDismissedPower) ||
       ((waterDeficit || sewageDeficit) && !modernCtl.utilityCrisisDismissedWater));
   const hasMilestoneBanner = !modernCtl.mapEditorMode && Boolean(modernCtl.milestoneBanner);
+  const zg = s?.zoneGrowth;
+  const showGrowthHint =
+    Boolean(s && zg) &&
+    !modernCtl.mapEditorMode &&
+    zg!.empty > 0 &&
+    zg!.ready === 0 &&
+    (growthHintDismissedTick < 0 || s!.tick - growthHintDismissedTick > 30);
   const showStarterGuide =
+    !showGrowthHint &&
     Boolean(s) &&
     !modernCtl.mapEditorMode &&
     !modernCtl.starterGuideDismissed &&
@@ -1516,6 +1584,7 @@ function ModernTopBannerStack() {
     !hasUtilityCrisis &&
     !hasMilestoneBanner &&
     !showStarterGuide &&
+    !showGrowthHint &&
     modernCtl.toasts.length === 0
   ) {
     return null;
@@ -1525,6 +1594,7 @@ function ModernTopBannerStack() {
       {hasDisaster && <ModernDisasterBanner />}
       {hasUtilityCrisis && <ModernUtilityCrisisBanner />}
       {hasMilestoneBanner && <ModernMilestoneBannerCard />}
+      {showGrowthHint && <ModernGrowthHint />}
       {showStarterGuide && (
         <div class="mod-starter-guide">
           <span>

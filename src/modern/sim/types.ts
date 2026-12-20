@@ -581,4 +581,20 @@ export interface ModernCityState {
   activeDisaster: ModernDisasterState | null;
   utilityDeficits?: ModernUtilityDeficits;
   powerBlackout?: ModernPowerBlackout;
+  /** Boş imarlı karoların neden bina almadığının günlük özeti (kaydedilmez, her gün yeniden hesaplanır). */
+  zoneGrowth?: ModernZoneGrowth;
+}
+
+/** İmar büyümesini engelleyen nedenler — oyuncuya "şehir neden büyümüyor?" sorusunun cevabı. */
+export interface ModernZoneGrowth {
+  /** Boş (binasız) imarlı karo sayısı */
+  empty: number;
+  /** Elektriği, suyu olan ve bina alabilecek boş karo */
+  ready: number;
+  noPower: number;
+  noWater: number;
+  /** Kanalizasyonu olmayan boş karo (bina yine kurulur ama seviye atlayamaz) */
+  noSewage: number;
+  /** Talebi düşük olduğu için beklenen imar türleri */
+  lowDemand: Array<'res' | 'com' | 'ind' | 'office'>;
 }

@@ -2863,3 +2863,10 @@ button.mod-elev-step:disabled {
   border-color: rgba(240, 180, 76, 0.55);
   background: rgba(240, 180, 76, 0.14);
 }
+
+.mod-growth-hint { flex-wrap: wrap; gap: 6px 12px; }
+.mod-growth-items { flex-wrap: wrap; gap: 6px 10px; }
+.mod-growth-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-weight: 600; }
+.mod-growth-item small { font-weight: 400; opacity: 0.85; }
+.mod-growth-item.ok { color: #9be39b; }
+.mod-growth-item.missing { color: #ffd27a; }
