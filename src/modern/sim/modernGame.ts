@@ -21,6 +21,22 @@ import {
   type ModernBuildingDef,
 } from './catalog';
 import {
+  BUILD_LEVEL_COST_PER_UNIT,
+  BUILD_MAX_RELIEF,
+  GROW_MAX_RELIEF,
+  ROAD_GRADE_COST_PER_UNIT,
+  ROAD_MAX_GRADE_CUT,
+  TERRAFORM_COST_PER_UNIT,
+  brushRadiusForSize,
+  brushUnitsForStrength,
+  computeWaterLevel,
+  planFootprintLevel,
+  planRoadGrade,
+  planTerraformBrush,
+  resolveTerrainForHeight,
+  type TerraformBrushMode,
+} from './terrain';
+import {
   createEmptyModernGrid,
   generateModernMap,
   hydrateCustomModernMap,
@@ -68,6 +84,7 @@ import {
   roadElevCode,
   roadElevLevel,
   type RoadPlan,
+  type RoadPlanCell,
   type RoadPlanOptions,
 } from './roadElevation';
 import {
@@ -298,6 +315,8 @@ interface ModernUndoEntry {
   kind: 'road' | 'zone' | 'pipe' | 'power' | 'terraform';
   cost: number;
   cells: ModernUndoCellDiff[];
+  /** Sürekli arazi fırçası darbesi: aynı darbedeki uygulamalar tek geri alma adımında birleşir. */
+  strokeId?: number;
   createdCurveId?: number;
   createdBuildingIds?: number[];
   removedBuildings?: ModernBuilding[];
@@ -505,6 +524,7 @@ export class ModernGame {
   private networksDirty = false;
   private fieldsDirty = false;
   private undoStack: ModernUndoEntry[] = [];
+  private readonly strokeUndoCells = new Map<number, Set<number>>();
 
   private constructor(state: ModernCityState) {
     this.state = state;
@@ -886,6 +906,39 @@ export class ModernGame {
   // --- Oyuncu Komutları ---
 
   /**
+   * Yüzey (kot 0) yol karoları için eğim sınırlı tesviye planı. Yalnız yeni zemin karoları kazılır/doldurulur;
+   * mevcut zemin yolları sabit çapa olarak kalır, yükseltilmiş/tünel karoları güzergâhı böler.
+   */
+  private planRoadGradeForPlan(cells: ReadonlyArray<RoadPlanCell>): ReturnType<typeof planRoadGrade> | null {
+    const { grid } = this.state;
+    const path: number[] = [];
+    const eligible = new Set<number>();
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (c.level !== 0) continue;
+      const fresh = !c.skip && c.layer === 'main' && grid.road[c.idx] === 0 && grid.occ[c.idx] < 0;
+      if (fresh) eligible.add(c.idx);
+      else if (c.layer === 'x') continue;
+      if (path.length > 0 && path[path.length - 1] === c.idx) continue;
+      path.push(c.idx);
+    }
+    if (eligible.size === 0) return null;
+    return planRoadGrade(grid, path, (idx) => !eligible.has(idx));
+  }
+
+  /** Yol önizlemesi için tesviye maliyeti / uygunluk tahmini (kot planı verilirse onu kullanır). */
+  estimateRoadGrade(
+    cells: ReadonlyArray<{ x: number; y: number }>,
+    plan?: RoadPlan | null,
+  ): { ok: boolean; cost: number; maxCut: number } {
+    const p = plan ?? this.planRoadCells(cells, 'road_2l', 0);
+    if (!p.ok) return { ok: true, cost: 0, maxCut: 0 };
+    const grade = this.planRoadGradeForPlan(p.cells);
+    if (!grade) return { ok: true, cost: 0, maxCut: 0 };
+    return { ok: grade.ok, cost: grade.units * ROAD_GRADE_COST_PER_UNIT, maxCut: grade.maxCut };
+  }
+
+  /**
    * Yol güzergâhının kot planını (köprü / viyadük / tünel / rampa / katlı kesişim) ve maliyetini
    * hesaplar; hiçbir şeyi değiştirmez. Önizleme ve inşa aynı planı kullanır.
    */
@@ -921,7 +974,20 @@ export class ModernGame {
       typeof elev === 'object' && elev !== null
         ? { baseLevel: elev.level, auto: elev.auto ?? true, ramps: true, strict: true }
         : { baseLevel: roadElevLevel(elev ?? 0), auto: false, ramps: false, strict: false };
-    const plan = planRoadElevation(grid, valid, roadType, code, opts);
+    // Zemin + otomatik kipte önce kazı/dolgu ile tesviye denenir: eğim ROAD_MAX_STEP içinde kalırsa yol yamacı
+    // izleyen zemin yolu olur; tesviye sınırı aşılırsa (derin vadi) kot planlayıcı viyadük/köprü seçer.
+    let planGrid = grid;
+    if (opts.auto && opts.baseLevel === 0 && valid.length >= 2) {
+      const path: number[] = [];
+      for (let i = 0; i < valid.length; i++) path.push(valid[i].y * w + valid[i].x);
+      const grade = planRoadGrade(grid, path, (idx) => grid.road[idx] > 0 || occ[idx] >= 0);
+      if (grade.ok && grade.changes.length > 0) {
+        const graded = grid.height.slice();
+        for (let i = 0; i < grade.changes.length; i++) graded[grade.changes[i].idx] = grade.changes[i].height;
+        planGrid = { ...grid, height: graded };
+      }
+    }
+    const plan = planRoadElevation(planGrid, valid, roadType, code, opts);
     return { ...plan, lockedHits, buildingHits };
   }
 
@@ -956,7 +1022,7 @@ export class ModernGame {
       return { ok: false, cost: plan.cost, reason: plan.reason };
     }
     const work = plan.cells.filter((c) => !c.skip);
-    const totalCost = plan.cost;
+    let totalCost = plan.cost;
 
     if (work.length === 0) {
       if (plan.lockedHits > 0) {
@@ -966,6 +1032,21 @@ export class ModernGame {
         return { ok: false, cost: 0, reason: 'Mevcut binaların üzerine yol çizilemez; önce yıkmalısınız.' };
       }
       return { ok: false, cost: 0, reason: 'Yol inşa edilebilecek uygun yeni karo bulunamadı.' };
+    }
+
+    // Yüzey yolları araziyi takip eder: en büyük eğim aşılırsa güzergâh otomatik tesviye edilir (kazı/dolgu ücretli)
+    const grade = this.planRoadGradeForPlan(plan.cells);
+    if (grade && !grade.ok) {
+      return {
+        ok: false,
+        cost: totalCost,
+        reason: `Yol eğimi çok dik: güzergâh ${grade.maxCut} birim kazı/dolgu gerektiriyor (en fazla ${ROAD_MAX_GRADE_CUT}). Arazi araçlarıyla (Eğim/Yumuşat) yamacı yumuşatın ya da viyadük/tünel kullanın.`,
+      };
+    }
+    const gradeHeights = new Map<number, number>();
+    if (grade) {
+      totalCost += grade.units * ROAD_GRADE_COST_PER_UNIT;
+      for (let i = 0; i < grade.changes.length; i++) gradeHeights.set(grade.changes[i].idx, grade.changes[i].height);
     }
 
     if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
@@ -998,6 +1079,7 @@ export class ModernGame {
       const c = work[i];
       const idx = c.idx;
       validIndices.push(idx);
+      const gradedH = gradeHeights.get(idx);
       undoCells.push({
         idx,
         road: road[idx],
@@ -1006,7 +1088,9 @@ export class ModernGame {
         roadX: roadX[idx],
         roadXMeta: roadXMeta[idx],
         zone: grid.zone[idx],
+        ...(gradedH !== undefined ? { height: grid.height[idx] } : {}),
       });
+      if (gradedH !== undefined) grid.height[idx] = gradedH;
       const elevCode = roadElevCode(c.level);
       if (elevCode !== 0 && curveElev === 0) curveElev = elevCode;
       if (c.layer === 'x') {
@@ -1471,15 +1555,26 @@ export class ModernGame {
       }
     }
 
-    if (!this.state.options.unlimitedMoney && this.state.money < def.cost) {
+    // Eğimli arazide taban otomatik düzlenir (kazı/dolgu ücretli); çok dik yamaçta yapı kurulamaz
+    const level = planFootprintLevel(grid, x, y, def.w, def.h);
+    if (level.relief > BUILD_MAX_RELIEF) {
       return {
         ok: false,
         cost: def.cost,
-        reason: `Yeterli bütçe yok (Gerekli: ${def.cost.toLocaleString('tr-TR')} ₵, Mevcut: ${this.state.money.toLocaleString('tr-TR')} ₵).`,
+        reason: `Arazi bu yapı için çok eğimli (taban farkı ${level.relief}, en fazla ${BUILD_MAX_RELIEF}). Önce Arazi → Düzle aracını kullanın.`,
+      };
+    }
+    const totalCost = def.cost + level.units * BUILD_LEVEL_COST_PER_UNIT;
+
+    if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
+      return {
+        ok: false,
+        cost: totalCost,
+        reason: `Yeterli bütçe yok (Gerekli: ${totalCost.toLocaleString('tr-TR')} ₵, Mevcut: ${this.state.money.toLocaleString('tr-TR')} ₵).`,
       };
     }
 
-    return { ok: true, cost: def.cost };
+    return { ok: true, cost: totalCost };
   }
 
   placeBuilding(defId: string, x: number, y: number): ModernActionResult {
@@ -1487,7 +1582,13 @@ export class ModernGame {
     if (!check.ok) return check;
 
     const def = BUILDING_CATALOG[defId];
-    this.spend(def.cost);
+    this.spend(check.cost);
+
+    // Yapı tabanını tek yüksekliğe düzle (eğimli arazide kazı/dolgu)
+    const level = planFootprintLevel(this.state.grid, x, y, def.w, def.h);
+    for (let i = 0; i < level.cells.length; i++) {
+      this.state.grid.height[level.cells[i]] = level.target;
+    }
 
     const id = this.state.nextBuildingId++;
     const building: ModernBuilding = {
@@ -1548,7 +1649,7 @@ export class ModernGame {
     this.checkUtilityDeficitPosts();
     this.state.rngState = this.rng.state;
 
-    return { ok: true, cost: def.cost, buildingId: id };
+    return { ok: true, cost: check.cost, buildingId: id };
   }
 
   placePowerLine(cells: ReadonlyArray<{ x: number; y: number }>): ModernActionResult {
@@ -1802,8 +1903,23 @@ export class ModernGame {
       return { ok: false, cost: 0, reason: 'Arazi düzenlemesi için uygun karo bulunamadı.' };
     }
 
+    if (mode === 'slope' || mode === 'smooth') {
+      // Hücre listesi ile eğim/yumuşatma: ilk ve son hücre arasında doğrusal rampa veya komşu ortalaması
+      const first = cells[0];
+      const last = cells[cells.length - 1];
+      return this.terraformBrush({
+        mode,
+        x: first.x,
+        y: first.y,
+        size: 1,
+        strength: 3,
+        slopeTo: mode === 'slope' ? { x: last.x, y: last.y } : undefined,
+      });
+    }
+
+    const waterLevel = computeWaterLevel(grid);
     const levelTargetHeight =
-      candidates.length === 1 ? 95 : clamp(height[candidates[0]], 65, 175);
+      candidates.length === 1 ? 95 : clamp(height[candidates[0]], waterLevel + 1, 175);
 
     const planned: Array<{ idx: number; nextTerrain: number; nextHeight: number }> = [];
     for (let i = 0; i < candidates.length; i++) {
@@ -1813,27 +1929,16 @@ export class ModernGame {
       let nextT = curT;
       let nextH = curH;
 
-      if (mode === 'raise') {
-        nextH = Math.min(240, curH + 18);
-        if (curT === TERRAIN_WATER && nextH >= 70) {
-          nextT = TERRAIN_GRASS;
-        } else if (nextH > 175) {
-          nextT = TERRAIN_ROCK;
-        }
-      } else if (mode === 'lower') {
-        nextH = Math.max(10, curH - 18);
-        if (nextH <= 60 && zone[idx] === 0) {
-          nextT = TERRAIN_WATER;
-        } else if (curT === TERRAIN_ROCK && nextH <= 170) {
-          nextT = TERRAIN_GRASS;
-        }
-      } else if (mode === 'level') {
-        nextH = levelTargetHeight;
-        if (curT === TERRAIN_WATER && nextH >= 70) {
-          nextT = TERRAIN_GRASS;
-        } else if (curT === TERRAIN_ROCK && nextH <= 170) {
-          nextT = TERRAIN_GRASS;
-        }
+      if (mode === 'raise' || mode === 'lower' || mode === 'level') {
+        // Deniz seviyesine saygılı: seviyenin altına inen kara su olur, üstüne çıkan su karaya döner
+        nextH =
+          mode === 'raise'
+            ? Math.min(240, curH + 18)
+            : mode === 'lower'
+              ? Math.max(10, curH - 18)
+              : levelTargetHeight;
+        if (zone[idx] > 0 && nextH <= waterLevel) nextH = waterLevel + 1;
+        nextT = resolveTerrainForHeight(curT, nextH, waterLevel, zone[idx] > 0);
       } else if (mode === 'trees') {
         if (curT === TERRAIN_WATER || curT === TERRAIN_ROCK || curT === TERRAIN_FOREST || zone[idx] > 0) {
           continue;
@@ -1884,6 +1989,141 @@ export class ModernGame {
     this.fieldsDirty = true;
     recomputeCityFields(this.state);
     return { ok: true, cost: totalCost, count: planned.length };
+  }
+
+  /**
+   * Fırça tabanlı arazi düzenleme (sürekli basılı tutma için tek uygulama adımı).
+   * raise/lower: merkezde güçle orantılı, kenarda yumuşak azalan; level: ilk tıklanan yüksekliğe doğru;
+   * smooth: komşu ortalamasına; slope: iki nokta arasında doğrusal rampa. Bina/yol karoları korunur.
+   * Aynı strokeId ile yapılan uygulamalar tek geri alma (Ctrl+Z) adımında birleşir.
+   */
+  terraformBrush(opts: {
+    mode: TerraformBrushMode;
+    x: number;
+    y: number;
+    size: number;
+    strength: number;
+    targetHeight?: number;
+    slopeTo?: { x: number; y: number };
+    slopeFromHeight?: number;
+    slopeToHeight?: number;
+    strokeId?: number;
+    dryRun?: boolean;
+  }): ModernActionResult & { units?: number } {
+    const { grid } = this.state;
+    const { w, occ, road, height, terrain } = grid;
+    if (!this.isCellInBounds(opts.x, opts.y)) {
+      return { ok: false, cost: 0, reason: 'Fırça harita dışında.' };
+    }
+    const waterLevel = computeWaterLevel(grid);
+    const surfaceAt = (x: number, y: number): number => {
+      const i = y * w + x;
+      return terrain[i] === TERRAIN_WATER ? waterLevel : height[i];
+    };
+    let lockedHits = 0;
+    let protectedHits = 0;
+    const plan = planTerraformBrush(grid, {
+      mode: opts.mode,
+      cx: opts.x + 0.5,
+      cy: opts.y + 0.5,
+      radius: brushRadiusForSize(opts.size),
+      units: brushUnitsForStrength(opts.strength),
+      targetHeight: opts.targetHeight ?? surfaceAt(opts.x, opts.y),
+      slopeFrom:
+        opts.mode === 'slope'
+          ? { x: opts.x, y: opts.y, h: opts.slopeFromHeight ?? surfaceAt(opts.x, opts.y) }
+          : undefined,
+      slopeTo:
+        opts.mode === 'slope' && opts.slopeTo && this.isCellInBounds(opts.slopeTo.x, opts.slopeTo.y)
+          ? {
+              x: opts.slopeTo.x,
+              y: opts.slopeTo.y,
+              h: opts.slopeToHeight ?? surfaceAt(opts.slopeTo.x, opts.slopeTo.y),
+            }
+          : undefined,
+      waterLevel,
+      isProtected: (x, y, idx) => {
+        if (!this.isCellUnlocked(x, y)) {
+          lockedHits++;
+          return true;
+        }
+        if (occ[idx] >= 0 || road[idx] > 0) {
+          protectedHits++;
+          return true;
+        }
+        return false;
+      },
+    });
+
+    const cost = this.state.options.unlimitedMoney ? 0 : Math.round(plan.units * TERRAFORM_COST_PER_UNIT);
+    if (plan.changes.length === 0) {
+      const reason =
+        lockedHits > 0 && protectedHits === 0
+          ? 'Kilitli harita karesinde arazi düzenlenemez.'
+          : protectedHits > 0
+            ? 'Bina veya yol bulunan karolarda arazi düzenlemesi yapılamaz.'
+            : opts.mode === 'level' || opts.mode === 'smooth'
+              ? 'Bu alan zaten düz.'
+              : 'Seçili alanda uygulanabilecek arazi değişikliği yok.';
+      return { ok: false, cost: 0, reason, units: 0 };
+    }
+    if (!this.state.options.unlimitedMoney && this.state.money < cost) {
+      return {
+        ok: false,
+        cost,
+        reason: `Arazi düzenlemesi için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`,
+        units: plan.units,
+      };
+    }
+    if (opts.dryRun) {
+      return { ok: true, cost, count: plan.changes.length, units: plan.units };
+    }
+
+    this.spend(cost);
+    const last = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1] : null;
+    const merge =
+      opts.strokeId !== undefined && last && last.kind === 'terraform' && last.strokeId === opts.strokeId ? last : null;
+    const entry: ModernUndoEntry = merge ?? { kind: 'terraform', cost: 0, cells: [], strokeId: opts.strokeId };
+    let known: Set<number> | null = null;
+    if (merge) {
+      known = this.strokeUndoCells.get(opts.strokeId!) ?? null;
+      if (!known) {
+        known = new Set(merge.cells.map((c) => c.idx));
+        this.strokeUndoCells.set(opts.strokeId!, known);
+      }
+    } else if (opts.strokeId !== undefined) {
+      known = new Set<number>();
+      this.strokeUndoCells.clear();
+      this.strokeUndoCells.set(opts.strokeId, known);
+    }
+    for (let i = 0; i < plan.changes.length; i++) {
+      const c = plan.changes[i];
+      if (!known || !known.has(c.idx)) {
+        entry.cells.push({ idx: c.idx, terrain: terrain[c.idx], height: height[c.idx] });
+        known?.add(c.idx);
+      }
+      height[c.idx] = c.height;
+      terrain[c.idx] = c.terrain;
+    }
+    entry.cost += cost;
+    if (!merge) this.pushUndoEntry(entry);
+
+    this.fieldsDirty = true;
+    return { ok: true, cost, count: plan.changes.length, units: plan.units };
+  }
+
+  /** Sürekli fırça darbesi bitti: şehir alanlarını (arazi değeri vb.) bir kez yeniden hesapla. */
+  finishTerraformStroke(): void {
+    this.strokeUndoCells.clear();
+    recomputeCityFields(this.state);
+  }
+
+  /** Karonun yüzey yüksekliği (su karosunda deniz seviyesi). */
+  getSurfaceHeight(x: number, y: number): number {
+    if (!this.isCellInBounds(x, y)) return 0;
+    const { grid } = this.state;
+    const i = y * grid.w + x;
+    return grid.terrain[i] === TERRAIN_WATER ? computeWaterLevel(grid) : grid.height[i];
   }
 
   private removeBuildingById(id: number): boolean {
@@ -2859,6 +3099,12 @@ export class ModernGame {
       // İlk 2 uygun boyut arasından tohumlu seçimle organik sokak çeşitliliği oluştur
       const pickPool = Math.min(2, validSizes.length);
       const [bw, bh] = validSizes[this.rng.int(0, pickPool - 1)];
+      // Çok eğimli parsellere kendiliğinden bina kurulmaz; makul eğimde taban ücretsiz düzlenir
+      const growLevel = planFootprintLevel(grid, x, y, bw, bh);
+      if (growLevel.relief > GROW_MAX_RELIEF) continue;
+      for (let li = 0; li < growLevel.cells.length; li++) {
+        grid.height[growLevel.cells[li]] = growLevel.target;
+      }
       const bDef = getZonedBuildingDef(zType, 1);
       const id = this.state.nextBuildingId++;
 

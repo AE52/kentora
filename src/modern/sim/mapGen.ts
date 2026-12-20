@@ -14,6 +14,7 @@ import {
   type ModernRoadCurve,
   type ModernRoadType,
 } from './types';
+import { featherPlateau, gradeRoadCells, rampShorelines } from './terrain';
 
 export const MODERN_GRID_SIZE = 150;
 export const MODERN_TILE_COLS = 5;
@@ -56,6 +57,35 @@ function fbm2d(x: number, y: number, seed: number): number {
 
 function clampByte(v: number): number {
   return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+}
+
+/** Sırt (ridged) gürültüsü: keskin dağ sırtları ve vadiler için 0..1. */
+function ridgedNoise(x: number, y: number, seed: number): number {
+  const v = 1 - Math.abs(fbm2d(x, y, seed) * 2 - 1);
+  return v * v;
+}
+
+/** Yumuşak Gauss tepe (merkezde amp, yarıçapta ~%37). */
+function hillBump(x: number, y: number, cx: number, cy: number, r: number, amp: number): number {
+  const d2 = ((x - cx) * (x - cx) + (y - cy) * (y - cy)) / (r * r);
+  return d2 > 9 ? 0 : amp * Math.exp(-d2);
+}
+
+/** Harita kabartmasını son haline getirir: kıyı rampası, yumuşak başlangıç platosu, yol tesviyesi. */
+function finalizeRelief(
+  grid: ModernGrid,
+  pad: { x: number; y: number; r: number },
+  paint: () => void,
+  curves: ModernRoadCurve[],
+): void {
+  rampShorelines(grid, 6);
+  clearFlatStarterPad(grid, pad.x, pad.y, pad.r);
+  featherPlateau(grid, pad.x, pad.y, pad.r, 9, 95);
+  paint();
+  gradeRoadCells(
+    grid,
+    curves.map((c) => c.cells),
+  );
 }
 
 function clamp100(v: number): number {
@@ -154,7 +184,6 @@ function paintRoadSegment(
     const idx = y * grid.w + x;
     if (clearToGrass && grid.terrain[idx] !== TERRAIN_WATER) {
       grid.terrain[idx] = TERRAIN_GRASS;
-      if (grid.height[idx] > 140) grid.height[idx] = 105;
     } else if (grid.terrain[idx] === TERRAIN_FOREST || grid.terrain[idx] === TERRAIN_ROCK) {
       grid.terrain[idx] = TERRAIN_GRASS;
     }
@@ -459,12 +488,22 @@ export function generateModernMap(
           height[idx] = clampByte(58 - depth);
           wind[idx] = clamp100(76 + detail * 20);
         } else {
-          // Kuzeye doğru yükselen rüzgârlı tepeler
-          const northHill = Math.max(0, (32 - y) / 32);
-          const elev = 86 + northHill * 110 + (n - 0.5) * 34 + (detail - 0.5) * 12;
+          // Kuzeye doğru yükselen rüzgârlı tepeler + iç kesimde dalgalı yamaçlar + kıyıda burun tepeleri
+          const northHill = Math.max(0, (34 - y) / 34);
+          const rolling = fbm2d(x / 15 + 3.1, y / 15 + 7.7, s4);
+          const ridges = ridgedNoise(x / 26, y / 26, s3 ^ 0x5bd1);
+          const headland =
+            hillBump(x, y, 18, 78, 12, 62) + hillBump(x, y, 132, 74, 13, 70) + hillBump(x, y, 104, 22, 14, 48);
+          const elev =
+            88 +
+            Math.pow(northHill, 1.25) * (94 + ridges * 60) +
+            (n - 0.5) * 36 +
+            (rolling - 0.5) * 52 +
+            headland +
+            (detail - 0.5) * 10;
           height[idx] = clampByte(elev);
 
-          if (elev > 175) {
+          if (elev > 182) {
             terrain[idx] = TERRAIN_ROCK;
           } else if (n > 0.62 && y < 82 && (y < 36 || x < 44 || x > 86)) {
             terrain[idx] = TERRAIN_FOREST;
@@ -491,15 +530,15 @@ export function generateModernMap(
     }
 
     addSandShorelines(grid);
-    clearFlatStarterPad(grid, 60, 56, 14);
-
-    // Kuzeyden geçen ana otoyol + kuzey giriş kolu (4-yönlü kesintisiz bağlantı)
-    paintRoadSegment(grid, curves, curveIdRef, 0, 40, w - 1, 40, 'highway', 0, true);
-    paintRoadSegment(grid, curves, curveIdRef, 60, 0, 60, 39, 'highway', 1, true, { x: 60, y: 0 }, { x: 60, y: 40 });
-    // Otoyol bağlantı rampası + başlangıç ağaçlı bulvarı + enine cadde
-    paintRoadSegment(grid, curves, curveIdRef, 60, 41, 60, 44, 'highway_ramp', 1, true, { x: 60, y: 40 }, { x: 60, y: 45 });
-    paintRoadSegment(grid, curves, curveIdRef, 60, 45, 60, 58, 'road_4l_tree', 0, true);
-    paintRoadSegment(grid, curves, curveIdRef, 48, 56, 72, 56, 'road_2l', 0, true);
+    finalizeRelief(grid, { x: 60, y: 54, r: 10 }, () => {
+      // Kuzeyden geçen ana otoyol + kuzey giriş kolu (4-yönlü kesintisiz bağlantı)
+      paintRoadSegment(grid, curves, curveIdRef, 0, 40, w - 1, 40, 'highway', 0, true);
+      paintRoadSegment(grid, curves, curveIdRef, 60, 0, 60, 39, 'highway', 1, true, { x: 60, y: 0 }, { x: 60, y: 40 });
+      // Otoyol bağlantı rampası + başlangıç ağaçlı bulvarı + enine cadde
+      paintRoadSegment(grid, curves, curveIdRef, 60, 41, 60, 44, 'highway_ramp', 1, true, { x: 60, y: 40 }, { x: 60, y: 45 });
+      paintRoadSegment(grid, curves, curveIdRef, 60, 45, 60, 58, 'road_4l_tree', 0, true);
+      paintRoadSegment(grid, curves, curveIdRef, 48, 56, 72, 56, 'road_2l', 0, true);
+    }, curves);
 
     return {
       grid,
@@ -548,8 +587,19 @@ export function generateModernMap(
           height[idx] = 52;
           wind[idx] = clamp100(48 + detail * 22);
         } else {
-          const edgeRise = Math.max(0, Math.abs(x - 75) - 54) * 2.2;
-          const elev = 82 + edgeRise + (n - 0.5) * 24 + (detail - 0.5) * 10;
+          const edgeRise = Math.max(0, Math.abs(x - 75) - 50) * 2.6;
+          // Nehirden uzaklaştıkça yükselen taraçalar + kuzeyde alçak tepeler
+          const terrace = Math.min(22, Math.max(0, Math.min(distMain, distBranch) - 6) * 0.55);
+          const lowHills = (fbm2d(x / 14 + 11.3, y / 14 + 2.9, s4) - 0.5) * 30 * Math.max(0.35, 1 - y / 110);
+          const elev =
+            74 +
+            terrace +
+            edgeRise +
+            lowHills +
+            hillBump(x, y, 120, 22, 12, 46) +
+            hillBump(x, y, 18, 112, 11, 38) +
+            (n - 0.5) * 22 +
+            (detail - 0.5) * 8;
           height[idx] = clampByte(elev);
 
           if (elev > 178) {
@@ -577,14 +627,14 @@ export function generateModernMap(
     }
 
     addSandShorelines(grid);
-    clearFlatStarterPad(grid, 50, 56, 12);
-
-    // Kuzeyden doğu-batı otoyolu (nehir üstünden köprü ile kesintisiz geçer)
-    paintRoadSegment(grid, curves, curveIdRef, 0, 40, w - 1, 40, 'highway', 0, false);
-    // Batı yakada hazır kavşak + bulvar + enine başlangıç caddesi (4-yönlü tam bağlı)
-    paintRoadSegment(grid, curves, curveIdRef, 50, 41, 50, 44, 'highway_ramp', 1, true, { x: 50, y: 40 }, { x: 50, y: 45 });
-    paintRoadSegment(grid, curves, curveIdRef, 50, 45, 50, 58, 'road_4l_tree', 0, true);
-    paintRoadSegment(grid, curves, curveIdRef, 40, 56, 60, 56, 'road_2l', 0, true);
+    finalizeRelief(grid, { x: 50, y: 54, r: 9 }, () => {
+      // Kuzeyden doğu-batı otoyolu (nehir üstünden köprü ile kesintisiz geçer)
+      paintRoadSegment(grid, curves, curveIdRef, 0, 40, w - 1, 40, 'highway', 0, false);
+      // Batı yakada hazır kavşak + bulvar + enine başlangıç caddesi (4-yönlü tam bağlı)
+      paintRoadSegment(grid, curves, curveIdRef, 50, 41, 50, 44, 'highway_ramp', 1, true, { x: 50, y: 40 }, { x: 50, y: 45 });
+      paintRoadSegment(grid, curves, curveIdRef, 50, 45, 50, 58, 'road_4l_tree', 0, true);
+      paintRoadSegment(grid, curves, curveIdRef, 40, 56, 60, 56, 'road_2l', 0, true);
+    }, curves);
 
     return {
       grid,
@@ -624,14 +674,23 @@ export function generateModernMap(
         height[idx] = 64;
         wind[idx] = clamp100(52 + detail * 20);
       } else {
-        // Batı (x < 32) ve Doğu (x > 114) yüksek dağ sırtları
-        const westRidge = Math.max(0, (32 - x) / 32);
-        const eastRidge = Math.max(0, (x - 114) / 36);
+        // Batı (x < 36) ve Doğu (x > 104) sarp dağ sırtları + vadi yamaçlarında tepeler
+        const westRidge = Math.min(1, Math.max(0, (36 - x) / 26));
+        const eastRidge = Math.min(1, Math.max(0, (x - 104) / 30));
         const ridge = Math.max(westRidge, eastRidge);
-        const elev = 92 + ridge * ridge * 145 + (n - 0.5) * 32 + (detail - 0.5) * 14;
+        const crest = ridgedNoise(x / 13 + 4.2, y / 13 + 1.7, s4);
+        const mountain = Math.pow(ridge, 1.35) * (70 + crest * crest * crest * 100);
+        const hills =
+          hillBump(x, y, 66, 24, 10, 78) +
+          hillBump(x, y, 98, 40, 9, 64) +
+          hillBump(x, y, 60, 108, 11, 70) +
+          hillBump(x, y, 100, 118, 9, 58) +
+          hillBump(x, y, 22, 64, 8, 40);
+        const foothill = (fbm2d(x / 11 + 9.9, y / 11 + 3.3, s2 ^ 0x2c1b) - 0.5) * 30;
+        const elev = 92 + mountain + hills + foothill + (n - 0.5) * 26 + (detail - 0.5) * 12;
         height[idx] = clampByte(elev);
 
-        if (elev > 164) {
+        if (elev > 182) {
           terrain[idx] = TERRAIN_ROCK;
         } else if (
           (ridge > 0.14 && n > 0.42) ||
@@ -660,14 +719,14 @@ export function generateModernMap(
   }
 
   addSandShorelines(grid);
-  clearFlatStarterPad(grid, 56, 60, 13);
-
-  // Kuzey-Güney vadi otoyolu
-  paintRoadSegment(grid, curves, curveIdRef, 40, 0, 40, h - 1, 'highway', 1, true);
-  // Hazır otoyol rampası + doğuya uzanan başlangıç bulvarı + dikey cadde (4-yönlü tam bağlı)
-  paintRoadSegment(grid, curves, curveIdRef, 41, 60, 44, 60, 'highway_ramp', 0, true, { x: 40, y: 60 }, { x: 45, y: 60 });
-  paintRoadSegment(grid, curves, curveIdRef, 45, 60, 59, 60, 'road_4l_tree', 0, true);
-  paintRoadSegment(grid, curves, curveIdRef, 56, 48, 56, 72, 'road_2l', 0, true);
+  finalizeRelief(grid, { x: 54, y: 60, r: 10 }, () => {
+    // Kuzey-Güney vadi otoyolu
+    paintRoadSegment(grid, curves, curveIdRef, 40, 0, 40, h - 1, 'highway', 1, true);
+    // Hazır otoyol rampası + doğuya uzanan başlangıç bulvarı + dikey cadde (4-yönlü tam bağlı)
+    paintRoadSegment(grid, curves, curveIdRef, 41, 60, 44, 60, 'highway_ramp', 0, true, { x: 40, y: 60 }, { x: 45, y: 60 });
+    paintRoadSegment(grid, curves, curveIdRef, 45, 60, 59, 60, 'road_4l_tree', 0, true);
+    paintRoadSegment(grid, curves, curveIdRef, 56, 48, 56, 72, 'road_2l', 0, true);
+  }, curves);
 
   return {
     grid,

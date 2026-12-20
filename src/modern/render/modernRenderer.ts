@@ -1,5 +1,5 @@
 // Kentora — Gerçekçi 3B 2:1 İzometrik PixiJS v8 Şehir Çizicisi (Tur 5 — Viyadük/Tünel, Aktarma Düğümleri & Batched-Sprite 60 FPS).
-import { Application, Container, Graphics, Rectangle, Sprite, Text, Texture } from 'pixi.js';
+import { Application, Container, Graphics, Mesh, MeshGeometry, Rectangle, Sprite, Text, Texture } from 'pixi.js';
 import { BUILDING_CATALOG, ROAD_CATALOG } from '../sim/catalog';
 import type { ModernGame } from '../sim/modernGame';
 import {
@@ -63,6 +63,13 @@ import {
 } from './modernTransit';
 import type { IModernRenderer, ModernFollowedVehicle, ModernPreviewState } from './modernRenderTypes';
 import {
+  HEIGHT_PX_PER_UNIT,
+  buildTerrainChunkGeometry,
+  heightToZ,
+  terrainField,
+  type TerrainChunkGeometry,
+} from './modernTerrain';
+import {
   hasRoadCrossing,
   isElevatedRoadCode,
   roadCodeOnLayer,
@@ -111,7 +118,6 @@ const TW = 64;
 const TH = 32;
 const HALF_W = TW * 0.5;
 const HALF_H = TH * 0.5;
-const ISO_GRID_UNIT = HALF_W * Math.SQRT2;
 const CHUNK_SIZE = 16; // 150×150 -> 10×10 (100 chunk), 144×144 -> 9×9 (81 chunk) dinamik
 const TERRAIN_PX_PER_TILE = 12; // 16×12 = 192×192 pürüzsüz doku/chunk (60 FPS + sıfır dama)
 const VIADUCT_LIFT_PX = 14; // Viyadük (roadElev === 1) 2:1 izometrik tabliye yükselmesi
@@ -122,6 +128,12 @@ const MAX_VISIBLE_VEHICLE_SPRITES = 160;
 /** Tüm kara araçlarının evlere göre ölçeği (türler arası oran korunur). */
 const VEHICLE_SCALE = 0.8;
 const MAX_VISIBLE_PEDESTRIANS = 140;
+// Arazi aydınlatması: sol-üst güneş (−gx, −gy, yukarı) — bina gölgeleri (+x, +y) ile tutarlı
+const SUN_LX = -0.56;
+const SUN_LY = -0.3;
+const SUN_LZ = 0.77;
+const NORMAL_EXAG = 1 / 11;
+const INV_HEIGHT_PX = 1 / HEIGHT_PX_PER_UNIT;
 
 // Gerçekçi yaya ceket/kıyafet renk paleti (lacivert, antrasit, bej, bordo, zeytin)
 const PEDESTRIAN_TINTS: readonly number[] = [
@@ -408,7 +420,8 @@ interface ChunkSlot {
   bounds: ModernWorldBounds;
   terrainCanvas: HTMLCanvasElement | null;
   terrainTex: Texture | null;
-  terrainSprite: Sprite;
+  terrainMesh: Mesh;
+  terrainGeom: TerrainChunkGeometry | null;
   terrainBuilt: boolean;
   terrainHash: number;
   terrainCheckNeeded: boolean;
@@ -676,7 +689,13 @@ function isoX(gx: number, gy: number): number {
   return (gx - gy) * HALF_W;
 }
 
+// Zemin kabartması: tüm katmanlar (yol, imar, ağaç, bina, araç, yaya, direk, önizleme) isoY üzerinden
+// karonun arazi yüksekliğine oturur. Düz (kabartmasız) izometrik Y için flatIsoY kullanın.
 function isoY(gx: number, gy: number): number {
+  return (gx + gy) * HALF_H - terrainField.zAt(gx, gy);
+}
+
+function flatIsoY(gx: number, gy: number): number {
   return (gx + gy) * HALF_H;
 }
 
@@ -1261,6 +1280,29 @@ function drawFootprintDiamond(g: Graphics, gx: number, gy: number, w: number, h:
   const y0 = gy + inset;
   const x1 = gx + w - inset;
   const y1 = gy + h - inset;
+  if (w > 2 || h > 2) {
+    // Büyük alanlar (harita karesi, büyük yapı) kenar boyunca karo karo örneklenir → kontur araziyi izler
+    const pts: number[] = [];
+    const nx = Math.max(1, Math.ceil(x1 - x0));
+    const ny = Math.max(1, Math.ceil(y1 - y0));
+    for (let i = 0; i < nx; i++) {
+      const xx = x0 + ((x1 - x0) * i) / nx;
+      pts.push(isoX(xx, y0), isoY(xx, y0));
+    }
+    for (let j = 0; j < ny; j++) {
+      const yy = y0 + ((y1 - y0) * j) / ny;
+      pts.push(isoX(x1, yy), isoY(x1, yy));
+    }
+    for (let i = nx; i > 0; i--) {
+      const xx = x0 + ((x1 - x0) * i) / nx;
+      pts.push(isoX(xx, y1), isoY(xx, y1));
+    }
+    for (let j = ny; j > 0; j--) {
+      const yy = y0 + ((y1 - y0) * j) / ny;
+      pts.push(isoX(x0, yy), isoY(x0, yy));
+    }
+    return g.poly(pts);
+  }
   return g.poly([
     isoX(x0, y0),
     isoY(x0, y0),
@@ -1732,6 +1774,9 @@ export class ModernRenderer implements IModernRenderer {
   private readonly terrainLayer = new Container();
   private readonly terrainIsoPlane = new Container();
   private readonly terrainRotated = new Container();
+  private readonly terrainMeshLayer = new Container();
+  private readonly terrainSkirtG = new Graphics();
+  private terrainFieldDirty = true;
   private readonly waterAnimLayer = new Graphics();
   private readonly districtLayer = new Graphics();
   private readonly zoneLayer = new Container();
@@ -1973,7 +2018,7 @@ export class ModernRenderer implements IModernRenderer {
     this.terrainRotated.rotation = Math.PI / 4;
     this.terrainIsoPlane.scale.set(1, 0.5);
     this.terrainIsoPlane.addChild(this.terrainRotated);
-    this.terrainLayer.addChild(this.terrainIsoPlane);
+    this.terrainLayer.addChild(this.terrainIsoPlane, this.terrainMeshLayer, this.terrainSkirtG);
 
     this.previewGhostSprite.visible = false;
     this.previewGhostSprite.anchor.set(0.5, 0.99);
@@ -2428,7 +2473,8 @@ export class ModernRenderer implements IModernRenderer {
 
   screenToGrid(clientX: number, clientY: number): { gx: number; gy: number } | null {
     const wp = this.camera.screenToWorld(clientX, clientY);
-    const gp = fromIso(wp.x, wp.y);
+    // Yükseklik-duyarlı seçim: tepelerde/vadilerde imlecin altındaki gerçek yüzey karosu
+    const gp = terrainField.pick(wp.x, wp.y);
     const gx = Math.floor(gp.x);
     const gy = Math.floor(gp.y);
     const { w, h } = this.game.state.grid;
@@ -2479,6 +2525,7 @@ export class ModernRenderer implements IModernRenderer {
 
   private primeInitialFrame(): void {
     if (!this.mounted) return;
+    this.syncTerrainField();
     this.cachedVisBounds = this.camera.getVisibleWorldBounds(180);
     this.cachedVisGrid = this.computeVisibleGridRect(this.cachedVisBounds);
     this.lastCameraVersion = this.camera.getTransformVersion();
@@ -2501,7 +2548,7 @@ export class ModernRenderer implements IModernRenderer {
     for (let i = 0; i < this.chunks.length; i++) {
       const c = this.chunks[i];
       const vis = rectsOverlap(c.bounds, visBounds);
-      c.terrainSprite.visible = vis;
+      c.terrainMesh.visible = vis;
       c.zoneG.visible = vis && c.hasZone;
       c.roadSprite.visible = vis && c.hasRoad;
       c.forestC.visible = vis && c.hasForest;
@@ -2619,6 +2666,12 @@ export class ModernRenderer implements IModernRenderer {
         this.lastLoadedTexCount = loadedNow;
         this.refreshAllSpriteTextures();
       }
+    }
+
+    // Arazi yüksekliği değiştiyse (arazi düzenleme / geri alma) paylaşılan zemin alanını tazele
+    if (this.checkTerrainHashes || this.dirtyTerrain || this.terrainFieldDirty) {
+      this.terrainFieldDirty = false;
+      this.syncTerrainField();
     }
 
     const camVer = this.camera.getTransformVersion();
@@ -2769,7 +2822,7 @@ export class ModernRenderer implements IModernRenderer {
       if (c.roadTex) {
         c.roadTex.destroy(true);
       }
-      c.terrainSprite.destroy();
+      c.terrainMesh.destroy();
       c.zoneG.destroy();
       c.roadSprite.destroy();
       c.forestC.destroy({ children: true });
@@ -2778,6 +2831,7 @@ export class ModernRenderer implements IModernRenderer {
     }
     this.chunks = [];
     this.terrainRotated.removeChildren();
+    this.terrainMeshLayer.removeChildren();
     this.zoneLayer.removeChildren();
     this.roadLayer.removeChildren();
     this.forestLayer.removeChildren();
@@ -2785,6 +2839,8 @@ export class ModernRenderer implements IModernRenderer {
     this.pipeLayer.removeChildren();
 
     const grid = this.game.state.grid;
+    terrainField.sync(grid, true);
+    this.terrainFieldDirty = false;
     this.chunkCols = Math.ceil(grid.w / CHUNK_SIZE);
     this.chunkRows = Math.ceil(grid.h / CHUNK_SIZE);
 
@@ -2795,16 +2851,20 @@ export class ModernRenderer implements IModernRenderer {
         const x1 = Math.min(grid.w, x0 + CHUNK_SIZE);
         const y1 = Math.min(grid.h, y0 + CHUNK_SIZE);
 
-        const bounds: ModernWorldBounds = {
-          minX: isoX(x0, y1) - TW,
-          minY: isoY(x0, y0) - TH - ROAD_MAX_LIFT_PX - 16,
-          maxX: isoX(x1, y0) + TW,
-          maxY: isoY(x1, y1) + TH,
-        };
+        const bounds: ModernWorldBounds = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+        this.computeChunkBounds(x0, y0, x1, y1, bounds);
 
-        const terrainSprite = new Sprite(Texture.EMPTY);
-        terrainSprite.position.set(x0 * ISO_GRID_UNIT, y0 * ISO_GRID_UNIT);
-        terrainSprite.visible = false;
+        // Kabartmalı arazi ağı: köşe + merkez tepe noktaları zemin yüksekliğiyle kaldırılır
+        const terrainGeom = buildTerrainChunkGeometry(terrainField, x0, y0, x1, y1);
+        const terrainMesh = new Mesh({
+          geometry: new MeshGeometry({
+            positions: terrainGeom.positions,
+            uvs: terrainGeom.uvs,
+            indices: terrainGeom.indices,
+          }),
+          texture: Texture.EMPTY,
+        });
+        terrainMesh.visible = false;
 
         const zoneG = new Graphics();
         zoneG.visible = false;
@@ -2819,7 +2879,6 @@ export class ModernRenderer implements IModernRenderer {
         const pipeG = new Graphics();
         pipeG.visible = false;
 
-        this.terrainRotated.addChild(terrainSprite);
         this.zoneLayer.addChild(zoneG);
         this.forestLayer.addChild(forestC);
         this.overlayLayer.addChild(overlayG);
@@ -2835,7 +2894,8 @@ export class ModernRenderer implements IModernRenderer {
           bounds,
           terrainCanvas: null,
           terrainTex: null,
-          terrainSprite,
+          terrainMesh,
+          terrainGeom,
           terrainBuilt: false,
           terrainHash: 0,
           terrainCheckNeeded: false,
@@ -2870,6 +2930,78 @@ export class ModernRenderer implements IModernRenderer {
     const roadOrdered = this.chunks.slice().sort((a, b) => a.cx + a.cy - (b.cx + b.cy) || a.cx - b.cx);
     for (let i = 0; i < roadOrdered.length; i++) {
       this.roadLayer.addChild(roadOrdered[i].roadSprite);
+      // Arazi ağları da arkadan öne: öndeki tepe arkadaki araziyi örter (ressam algoritması)
+      this.terrainMeshLayer.addChild(roadOrdered[i].terrainMesh);
+    }
+    this.rebuildTerrainSkirts();
+  }
+
+  // --- Arazi Kabartması: chunk sınırları, alan senkronu, kenar etekleri ---
+
+  private computeChunkBounds(x0: number, y0: number, x1: number, y1: number, out: ModernWorldBounds): void {
+    const rz = terrainField.rangeZ(x0, y0, x1, y1);
+    out.minX = isoX(x0, y1) - TW;
+    out.minY = flatIsoY(x0, y0) - TH - ROAD_MAX_LIFT_PX - 16 - Math.max(0, rz.max);
+    out.maxX = isoX(x1, y0) + TW;
+    out.maxY = flatIsoY(x1, y1) + TH - Math.min(0, rz.min);
+  }
+
+  /** Yükseklik alanını ızgarayla senkronlar; değiştiyse chunk sınırlarını, ağlarını ve etekleri yeniler. */
+  private syncTerrainField(): boolean {
+    const grid = this.game.state.grid;
+    if (!terrainField.sync(grid)) return false;
+    for (let i = 0; i < this.chunks.length; i++) {
+      const c = this.chunks[i];
+      this.computeChunkBounds(c.x0, c.y0, c.x1, c.y1, c.bounds);
+      c.terrainCheckNeeded = true;
+    }
+    this.updateCameraBounds();
+    this.rebuildTerrainSkirts();
+    // Toplu taşıma durak/ray/hat çizimi zemine oturduğu için yeniden çizilir
+    this.transitView.invalidateGeometry();
+    this.dirtyTransit = true;
+    // Kabartma değişti: kamera önbelleğini geçersiz kıl (görünür ızgara dikdörtgeni yeniden hesaplanır)
+    this.lastCameraVersion = -1;
+    return true;
+  }
+
+  /** Haritanın ön kenarlarında (güney-batı ve güney-doğu) toprak/kaya kesit etekleri. */
+  private rebuildTerrainSkirts(): void {
+    const g = this.terrainSkirtG;
+    g.clear();
+    const grid = this.game.state.grid;
+    const { w, h, terrain } = grid;
+    if (w === 0 || h === 0) return;
+    const baseZ = heightToZ(0) - 18;
+    const wl = terrainField.waterZ;
+    // Sol-ön kenar (y = h): yüz sola bakar (aydınlık), sağ-ön kenar (x = w): yüz sağa bakar (gölgede)
+    for (let i = 0; i < w; i++) {
+      const za = terrainField.zCorner(i, h);
+      const zb = terrainField.zCorner(i + 1, h);
+      const ax = isoX(i, h);
+      const bx = isoX(i + 1, h);
+      const ay = flatIsoY(i, h);
+      const by = flatIsoY(i + 1, h);
+      const isWater = terrain[(h - 1) * w + i] === TERRAIN_WATER;
+      g.poly([ax, ay - za, bx, by - zb, bx, by - baseZ, ax, ay - baseZ]).fill({ color: isWater ? 0x2c4b5e : 0x6b5440 });
+      g.poly([ax, ay - za, bx, by - zb, bx, by - zb + 5, ax, ay - za + 5]).fill({ color: isWater ? 0x3d6a80 : 0x4f6a3a });
+      if (isWater) {
+        g.poly([ax, ay - wl + 6, bx, by - wl + 6, bx, by - baseZ, ax, ay - baseZ]).fill({ color: 0x4a3c30 });
+      }
+    }
+    for (let j = 0; j < h; j++) {
+      const za = terrainField.zCorner(w, j);
+      const zb = terrainField.zCorner(w, j + 1);
+      const ax = isoX(w, j);
+      const bx = isoX(w, j + 1);
+      const ay = flatIsoY(w, j);
+      const by = flatIsoY(w, j + 1);
+      const isWater = terrain[j * w + (w - 1)] === TERRAIN_WATER;
+      g.poly([ax, ay - za, bx, by - zb, bx, by - baseZ, ax, ay - baseZ]).fill({ color: isWater ? 0x213a49 : 0x4c3b2d });
+      g.poly([ax, ay - za, bx, by - zb, bx, by - zb + 5, ax, ay - za + 5]).fill({ color: isWater ? 0x2f5566 : 0x3b5230 });
+      if (isWater) {
+        g.poly([ax, ay - wl + 6, bx, by - wl + 6, bx, by - baseZ, ax, ay - baseZ]).fill({ color: 0x382c23 });
+      }
     }
   }
 
@@ -2883,18 +3015,21 @@ export class ModernRenderer implements IModernRenderer {
     const { w, h } = this.game.state.grid;
     this.camera.bounds = {
       minX: isoX(0, h) - 240,
-      minY: isoY(0, 0) - 200,
+      minY: flatIsoY(0, 0) - 200 - Math.max(0, terrainField.maxZ),
       maxX: isoX(w, 0) + 240,
-      maxY: isoY(w, h) + 240,
+      maxY: flatIsoY(w, h) + 240 - Math.min(0, terrainField.minZ),
     };
   }
 
   private computeVisibleGridRect(b: ModernWorldBounds): GridRect {
     const { w, h } = this.game.state.grid;
-    const p0 = fromIso(b.minX, b.minY);
-    const p1 = fromIso(b.maxX, b.minY);
-    const p2 = fromIso(b.maxX, b.maxY);
-    const p3 = fromIso(b.minX, b.maxY);
+    // Kabartma: yüksek karolar ekranda yukarı kayar → görünür alanı en düşük/yüksek zemin kadar genişlet
+    const minWY = b.minY + Math.min(0, terrainField.minZ);
+    const maxWY = b.maxY + Math.max(0, terrainField.maxZ);
+    const p0 = fromIso(b.minX, minWY);
+    const p1 = fromIso(b.maxX, minWY);
+    const p2 = fromIso(b.maxX, maxWY);
+    const p3 = fromIso(b.minX, maxWY);
     const minX = clamp(Math.floor(Math.min(p0.x, p1.x, p2.x, p3.x)) - 2, 0, w - 1);
     const maxX = clamp(Math.ceil(Math.max(p0.x, p1.x, p2.x, p3.x)) + 2, 0, w - 1);
     const minY = clamp(Math.floor(Math.min(p0.y, p1.y, p2.y, p3.y)) - 2, 0, h - 1);
@@ -2908,11 +3043,12 @@ export class ModernRenderer implements IModernRenderer {
 
   private computeChunkTerrainHash(c: ChunkSlot): number {
     const { w, h, terrain, height } = this.game.state.grid;
-    const y0 = Math.max(0, c.y0 - 1);
-    const y1 = Math.min(h - 1, c.y1);
-    const x0 = Math.max(0, c.x0 - 1);
-    const x1 = Math.min(w - 1, c.x1);
-    let hash = 2166136261;
+    // Eğim gölgelemesi ±1 karo + bilineer köşe örneklemesi kullandığı için ±2 tampon
+    const y0 = Math.max(0, c.y0 - 2);
+    const y1 = Math.min(h - 1, c.y1 + 1);
+    const x0 = Math.max(0, c.x0 - 2);
+    const x1 = Math.min(w - 1, c.x1 + 1);
+    let hash = Math.imul(2166136261 ^ terrainField.waterLevel, 16777619);
     for (let y = y0; y <= y1; y++) {
       const row = y * w;
       for (let x = x0; x <= x1; x++) {
@@ -3067,10 +3203,10 @@ export class ModernRenderer implements IModernRenderer {
 
     for (let i = 0; i < this.chunks.length; i++) {
       const c = this.chunks[i];
-      const vis = cameraMoved ? rectsOverlap(c.bounds, visBounds) : c.terrainSprite.visible;
+      const vis = cameraMoved ? rectsOverlap(c.bounds, visBounds) : c.terrainMesh.visible;
 
       if (cameraMoved) {
-        c.terrainSprite.visible = vis;
+        c.terrainMesh.visible = vis;
         c.zoneG.visible = vis && c.hasZone;
         c.roadSprite.visible = vis && c.hasRoad;
         c.forestC.visible = vis && c.hasForest;
@@ -3088,6 +3224,10 @@ export class ModernRenderer implements IModernRenderer {
           c.terrainBuilt = false;
           c.forestBuilt = false;
           c.roadBuilt = false;
+          // Kabartma değişince zemine oturan imar/bindirme/boru katmanları da yeni yüksekliğe taşınır
+          c.zoneBuilt = false;
+          c.overlayBuilt = false;
+          c.pipeBuilt = false;
           this.allTerrainBaked = false;
         }
       }
@@ -3249,6 +3389,7 @@ export class ModernRenderer implements IModernRenderer {
     c.hasWater = foundWater;
 
     const invP = 1 / TERRAIN_PX_PER_TILE;
+    const field = terrainField;
     const maxW = w - 1;
     const maxH = h - 1;
 
@@ -3343,13 +3484,28 @@ export class ModernRenderer implements IModernRenderer {
         else if (t11 === TERRAIN_ROCK) wtRock += w11;
         else if (t11 === TERRAIN_FOREST) wtForest += w11;
 
-        // Sürekli yükseklik + geniş yumuşatılmış yamaç gölgesi (düz başlangıç platosu kenar izi bırakmaz!)
+        // Gerçek kabartma: zemin kaldırma alanından (mesh ile birebir) eğim, normal ve iç bükeylik
         const hVal = sampleH(gx, gy);
-        const dhx = (sampleH(gx + 1.4, gy) - sampleH(gx - 1.4, gy)) * 0.36;
-        const dhy = (sampleH(gx, gy + 1.4) - sampleH(gx, gy - 1.4)) * 0.36;
-        // Sol-üst güneş (izometrikte -gx, -gy yönü) → sağ-alt yamaçlar yumuşak gölgeli
-        const hillShade = clamp(-(dhx * 0.72 + dhy * 0.52) * 0.0082, -0.16, 0.15);
-        const elevLift = clamp((hVal - 95) * 0.00085, -0.04, 0.08);
+        const zC = field.zAt(gx, gy);
+        const zXp = field.zAt(gx + 1, gy);
+        const zXm = field.zAt(gx - 1, gy);
+        const zYp = field.zAt(gx, gy + 1);
+        const zYm = field.zAt(gx, gy - 1);
+        const dzx = (zXp - zXm) * 0.5;
+        const dzy = (zYp - zYm) * 0.5;
+        // Normal (karo yatay ölçeği ≈ 45 px) — sol-üst güneş (−gx, −gy), bina gölgeleriyle aynı yön
+        const nx = -dzx * NORMAL_EXAG;
+        const ny = -dzy * NORMAL_EXAG;
+        const nLen = Math.sqrt(nx * nx + ny * ny + 1);
+        const lambert = (nx * SUN_LX + ny * SUN_LY + SUN_LZ) / nLen;
+        const relLight = lambert / SUN_LZ;
+        const hillShade = clamp(0.25 + relLight * 0.75, 0.52, 1.24) - 1;
+        // İç bükey vadi tabanları hafif koyu (ortam kapanması), dışbükey sırtlar hafif açık
+        const lap = (zXp + zXm + zYp + zYm) * 0.25 - zC;
+        const cavity = clamp(lap * 0.006, -0.05, 0.1);
+        const slopeU = Math.sqrt(dzx * dzx + dzy * dzy) * INV_HEIGHT_PX;
+        const surfH = zC * INV_HEIGHT_PX + 95;
+        const elevLift = clamp((surfH - 95) * 0.0006, -0.03, 0.05) - cavity;
 
         let r: number;
         let g: number;
@@ -3436,7 +3592,54 @@ export class ModernRenderer implements IModernRenderer {
             gb += (sb - gb) * sandMix;
           }
 
-          // Sol-üst güneş + yamaç gölgelemesi (hillshade)
+          // Yükselti kuşakları: yüksek yaylalar kuru zeytin, zirveler çıplak kaya ve kar
+          const highT = clamp((surfH - 150) / 60, 0, 1);
+          if (highT > 0.001 && wtWater < 0.05) {
+            const hr = 118 + nMeso * 16;
+            const hg = 116 + nMeso * 12;
+            const hb = 92 + nMeso * 10;
+            const k = highT * 0.55 * (1 - wtForest * 0.6);
+            gr += (hr - gr) * k;
+            gg += (hg - gg) * k;
+            gb += (hb - gb) * k;
+          }
+
+          // Eğim malzemeleri: orta yamaçlarda toprak, dik şevlerde katmanlı kaya/uçurum
+          const dirtT = clamp((slopeU - 6) / 8, 0, 1) * (1 - wtWater) * (1 - wtForest * 0.5);
+          if (dirtT > 0.001) {
+            const dr = 132 + nFine * 14;
+            const dg = 110 + nFine * 10;
+            const db = 80 + nFine * 8;
+            const k = dirtT * 0.55;
+            gr += (dr - gr) * k;
+            gg += (dg - gg) * k;
+            gb += (db - gb) * k;
+          }
+          const cliffT = clamp((slopeU - 13) / 12, 0, 1) * (1 - clamp(wtWater * 2, 0, 1));
+          if (cliffT > 0.001 || wtRock > 0.001) {
+            // Kaya taneciği: piksel düzeyinde ince doku (uzaktan bulanık görünmesin)
+            const grain = (hashCell(px + c.x0 * TERRAIN_PX_PER_TILE, py + c.y0 * TERRAIN_PX_PER_TILE, 17) - 0.5) * 14;
+            gr += grain * (cliffT + wtRock * 0.7);
+            gg += grain * (cliffT + wtRock * 0.7);
+            gb += grain * (cliffT + wtRock * 0.7);
+          }
+          if (cliffT > 0.001) {
+            const strata = Math.sin(surfH * 0.32 + nMeso * 9 + nFine * 3) * 6 + (nMicro - 0.5) * 18 + (nFine - 0.5) * 10;
+            const cr = 116 + strata;
+            const cg = 108 + strata * 0.92;
+            const cb = 98 + strata * 0.8;
+            gr += (cr - gr) * cliffT;
+            gg += (cg - gg) * cliffT;
+            gb += (cb - gb) * cliffT;
+          }
+          const snowT = clamp((surfH - 226) / 14, 0, 1) * (1 - cliffT * 0.75) * clamp(0.65 + nMeso * 0.6, 0, 1);
+          if (snowT > 0.001) {
+            gr += (238 - gr) * snowT;
+            gg += (242 - gg) * snowT;
+            gb += (246 - gb) * snowT;
+          }
+
+          // Sol-üst güneş + gerçek yamaç gölgelemesi (hillshade)
           const shade = 1 + hillShade + elevLift;
           r = gr * shade;
           g = gg * shade;
@@ -3459,11 +3662,13 @@ export class ModernRenderer implements IModernRenderer {
       tex.source.scaleMode = 'linear';
       tex.source.addressMode = 'clamp-to-edge';
       c.terrainTex = tex;
-      c.terrainSprite.texture = tex;
+      c.terrainMesh.texture = tex;
     }
-    // 0.6px dikiş örtüşmesi sayesinde hiçbir yakınlaştırmada chunk çatlağı oluşmaz
-    c.terrainSprite.width = spanX * ISO_GRID_UNIT + 0.6;
-    c.terrainSprite.height = spanY * ISO_GRID_UNIT + 0.6;
+    // Kabartmalı ağ tepe noktalarını güncel zemin yüksekliğine taşı (yalnızca bu chunk)
+    c.terrainGeom = buildTerrainChunkGeometry(field, c.x0, c.y0, c.x1, c.y1, c.terrainGeom);
+    const geo = c.terrainMesh.geometry as MeshGeometry;
+    if (geo.positions !== c.terrainGeom.positions) geo.positions = c.terrainGeom.positions;
+    geo.getBuffer('aPosition').update();
     c.terrainHash = this.computeChunkTerrainHash(c);
     c.terrainCheckNeeded = false;
   }
@@ -3566,7 +3771,7 @@ export class ModernRenderer implements IModernRenderer {
         if (count === 0) continue;
 
         const baseX = isoX(x + 0.5, y + 0.5);
-        const baseY = isoY(x + 0.5, y + 0.5);
+        const sortBaseY = flatIsoY(x + 0.5, y + 0.5);
 
         for (let k = 0; k < count; k++) {
           const rx = (hashCell(x, y, 50 + k * 7) - 0.5) * 32;
@@ -3577,12 +3782,15 @@ export class ModernRenderer implements IModernRenderer {
 
           const sp = new Sprite(frames[frameIdx]);
           sp.anchor.set(0.48, 0.85);
-          sp.position.set(baseX + rx, baseY + ry + 3);
+          // Ağaç kökü tam kendi noktasındaki zemine oturur (yamaçta havada kalmaz)
+          const tgx = x + 0.5 + (rx / HALF_W + ry / HALF_H) * 0.5;
+          const tgy = y + 0.5 + (ry / HALF_H - rx / HALF_W) * 0.5;
+          sp.position.set(baseX + rx, sortBaseY + ry + 3 - terrainField.zAt(tgx, tgy));
           sp.scale.set(sc * flip, sc);
           // Hafif organik renk sıcaklığı varyasyonu
           const tone = hashCell(x, y, 240 + k * 23);
           sp.tint = tone < 0.33 ? 0xeef5e8 : tone < 0.66 ? 0xffffff : 0xf4f2df;
-          placed.push({ sp, sortY: baseY + ry });
+          placed.push({ sp, sortY: sortBaseY + ry });
         }
       }
     }
@@ -3690,8 +3898,10 @@ export class ModernRenderer implements IModernRenderer {
     // Dinamik chunk izometrik dünya sınırları (150×150 son kenar 6×16 / 6×6 chunk'lar dahil sıfır taşma/kesilme!)
     const worldMinX = isoX(c.x0, c.y1);
     const worldMaxX = isoX(c.x1, c.y0);
-    const worldMinY = isoY(c.x0, c.y0);
-    const worldMaxY = isoY(c.x1, c.y1);
+    // Kabartma: yol tuvali chunk'ın en yüksek/en alçak zemin kaldırmasını da kapsamalı
+    const roadZ = terrainField.rangeZ(c.x0 - 1, c.y0 - 1, c.x1 + 1, c.y1 + 1);
+    const worldMinY = flatIsoY(c.x0, c.y0) - Math.max(0, roadZ.max);
+    const worldMaxY = flatIsoY(c.x1, c.y1) - Math.min(0, roadZ.min);
     const originX = Math.floor(worldMinX - ROAD_CANVAS_PAD_X);
     const originY = Math.floor(worldMinY - ROAD_CANVAS_PAD_TOP);
     const pxW = Math.max(8, Math.ceil(worldMaxX - worldMinX + ROAD_CANVAS_PAD_X * 2));
@@ -4967,14 +5177,15 @@ export class ModernRenderer implements IModernRenderer {
           const st = getRoadStyle(rc);
           const cxp = isoX(x + 0.5, y + 0.5);
           const groundLift = terrainLiftPx(grid, x, y);
-          const cyp = isoY(x + 0.5, y + 0.5) - groundLift;
+          // Ayak tabanı karonun zemininde (flatIsoY − zemin); tabliye yerel zemine göre selfLift kadar yukarıda
+          const cyp = flatIsoY(x + 0.5, y + 0.5) - groundLift;
           const wide = st.isHighway || st.rt === 'road_6l';
           if (terrain[idx] === TERRAIN_WATER) {
             // Su üstü köprü: ayaklar iki karoda bir, tabanda dalga köpüğü
             if ((x + y) % 2 !== 0) continue;
             drawPierFoam(ctx, cxp, cyp, wide);
           }
-          drawConcretePier(cxp, cyp, wide, selfLift - groundLift);
+          drawConcretePier(cxp, cyp, wide, selfLift);
         }
       }
 
@@ -5568,7 +5779,7 @@ export class ModernRenderer implements IModernRenderer {
         y <= vis.maxY + margin;
 
       // Direk kendi karosunun arazi yüksekliğinde durur
-      sp.position.set(isoX(x + 0.5, y + 0.5), isoY(x + 1, y + 1) - terrainLiftPx(grid, x, y));
+      sp.position.set(isoX(x + 0.5, y + 0.5), flatIsoY(x + 1, y + 1) - terrainLiftPx(grid, x, y));
       if (inView && hasPylonTex && pylonTex.width > 2) {
         // Gerçekçi direk ölçeği (binalardan dev olmasın!)
         const sc = (TW * 0.54) / pylonTex.width;
@@ -5663,7 +5874,7 @@ export class ModernRenderer implements IModernRenderer {
       const x = idx % w;
       const y = (idx - x) / w;
       const sx = isoX(x + 0.5, y + 0.5);
-      const sy = isoY(x + 0.5, y + 0.5) - wireHeight - terrainLiftPx(grid, x, y);
+      const sy = flatIsoY(x + 0.5, y + 0.5) - wireHeight - terrainLiftPx(grid, x, y);
       const energized = powered[idx] === 1;
 
       if (!hasPylonTex) {
@@ -5702,7 +5913,7 @@ export class ModernRenderer implements IModernRenderer {
                   sx,
                   sy,
                   isoX(nx + 0.5, ny + 0.5),
-                  isoY(nx + 0.5, ny + 0.5) - wireHeight - terrainLiftPx(grid, nx, ny),
+                  flatIsoY(nx + 0.5, ny + 0.5) - wireHeight - terrainLiftPx(grid, nx, ny),
                   energized || powered[nIdx] === 1,
                 );
               }
@@ -5749,7 +5960,7 @@ export class ModernRenderer implements IModernRenderer {
               sx,
               sy,
               isoX(nx + 0.5, ny + 0.5),
-              isoY(nx + 0.5, ny + 0.5) - wireHeight - terrainLiftPx(grid, nx, ny),
+              flatIsoY(nx + 0.5, ny + 0.5) - wireHeight - terrainLiftPx(grid, nx, ny),
               energized || powered[bestIdx] === 1,
             );
           }
@@ -6052,7 +6263,7 @@ export class ModernRenderer implements IModernRenderer {
       const fy = smp.gy;
       const { liftPx, inTunnel } = this.transitLiftAt(tv, smp);
       const sx = isoX(fx, fy);
-      const sy = isoY(fx, fy) - liftPx;
+      const sy = flatIsoY(fx, fy) - liftPx; // liftPx = zemin (terrainLiftPx) + yol kotu
       tv.curGx = fx;
       tv.curGy = fy;
       tv.screenX = sx;
@@ -6482,7 +6693,15 @@ export class ModernRenderer implements IModernRenderer {
       // Sıkılaştırılmış taban izi: her bina kendi (w × h) elmasına temiz oturur, komşu yola/arsaya taşmaz!
       const footprintW = (b.w + b.h) * (TW * 0.46);
       const centerX = isoX(b.x + b.w * 0.5, b.y + b.h * 0.5);
-      const bottomY = isoY(b.x + b.w, b.y + b.h);
+      // Bina tabanı: ön/sol/sağ taban köşelerinden en alçağına otur (yamaçta havada kalmaz, hafif gömülür)
+      const bottomY =
+        flatIsoY(b.x + b.w, b.y + b.h) -
+        Math.min(
+          terrainField.zAt(b.x + b.w, b.y + b.h),
+          terrainField.zAt(b.x, b.y + b.h),
+          terrainField.zAt(b.x + b.w, b.y),
+          terrainField.zAt(b.x + b.w * 0.5, b.y + b.h * 0.5),
+        );
 
       if (!pipeView && b.defId !== 'power_pylon') {
         shadowVisibleList.push(b);

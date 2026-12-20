@@ -81,6 +81,12 @@ export type ModernToolKind =
   | 'bulldoze'
   | 'tile_buy';
 
+export type TerraformBrushSize = 1 | 3 | 5 | 7 | 9;
+export const TERRAFORM_BRUSH_SIZES: readonly TerraformBrushSize[] = [1, 3, 5, 7, 9];
+/** Basılı tutulan fırçanın uygulama aralığı (saniye). */
+const TERRAFORM_TICK_SEC = 0.07;
+const CONTINUOUS_TERRAFORM: ReadonlySet<ModernTerraformMode> = new Set(['raise', 'lower', 'level', 'smooth']);
+
 export interface ModernTool {
   kind: ModernToolKind;
   roadType?: ModernRoadType;
@@ -289,7 +295,13 @@ export class ModernController {
   selectedZoneType: ModernZoneType = 'res_low';
   zoneDrawMode: ModernZoneDrawMode = 'brush';
   selectedTerraformMode: ModernTerraformMode = 'raise';
-  terraformBrushSize: 1 | 3 | 5 = 3;
+  terraformBrushSize: TerraformBrushSize = 5;
+  /** Fırça gücü: 1 hafif, 2 orta, 3 güçlü. */
+  terraformStrength: 1 | 2 | 3 = 2;
+  /** Sürmekte olan arazi fırçası darbesinin toplam maliyeti (canlı gösterim). */
+  terraformStrokeCost = 0;
+  private terraformStroke: { id: number; target: number; accum: number; applied: number } | null = null;
+  private terraformStrokeSeq = 1;
 
   overlay: ModernOverlay = 'none';
   private autoOverlay: ModernOverlay | null = null;
@@ -917,6 +929,17 @@ export class ModernController {
 
     if (simStepped) {
       this.renderer?.markDirty();
+    }
+    // Basılı tutulan arazi fırçası: fare hareketsizken bile sürekli etki
+    if (this.terraformStroke) {
+      this.terraformStroke.accum += dt;
+      let ticks = 0;
+      while (this.terraformStroke && this.terraformStroke.accum >= TERRAFORM_TICK_SEC && ticks < 3) {
+        this.terraformStroke.accum -= TERRAFORM_TICK_SEC;
+        this.applyTerraformTick();
+        ticks++;
+      }
+      if (this.terraformStroke && this.terraformStroke.accum > TERRAFORM_TICK_SEC) this.terraformStroke.accum = 0;
     }
     this.renderer?.update(dt);
 
@@ -1631,13 +1654,80 @@ export class ModernController {
     this.setTool({ kind: 'terraform', terraformMode: mode });
   }
 
-  setTerraformBrushSize(size: 1 | 3 | 5): void {
+  setTerraformBrushSize(size: TerraformBrushSize): void {
     modernSound.play('click');
     this.terraformBrushSize = size;
     if (this.hoveredCell && this.tool.kind === 'terraform') {
       this.updateHoverPreview(this.hoveredCell);
     }
     this.emit();
+  }
+
+  setTerraformStrength(strength: 1 | 2 | 3): void {
+    modernSound.play('click');
+    this.terraformStrength = strength;
+    if (this.hoveredCell && this.tool.kind === 'terraform') {
+      this.updateHoverPreview(this.hoveredCell);
+    }
+    this.emit();
+  }
+
+  /** Basılı tutulan arazi fırçasını bir adım uygula (raise/lower/level/smooth). */
+  private applyTerraformTick(): void {
+    const g = this.game;
+    const stroke = this.terraformStroke;
+    const pt = this.hoveredCell;
+    if (!g || !stroke || !pt) return;
+    const mode = (this.tool.terraformMode ?? this.selectedTerraformMode) as 'raise' | 'lower' | 'level' | 'smooth';
+    const res = g.terraformBrush({
+      mode,
+      x: pt.x,
+      y: pt.y,
+      size: this.terraformBrushSize,
+      strength: this.terraformStrength,
+      targetHeight: stroke.target,
+      strokeId: stroke.id,
+    });
+    if (res.ok) {
+      stroke.applied++;
+      this.terraformStrokeCost += res.cost;
+      this.renderer?.markDirty();
+      this.setLivePreview(this.buildTerraformPreview(this.brushCells(pt), mode));
+    } else if (res.cost > 0 || /bütçe/.test(res.reason ?? '')) {
+      // Para bitti: darbeyi sonlandır
+      this.toast(res.reason ?? 'Arazi düzenlenemedi.', 'err');
+      this.endTerraformStroke();
+    }
+  }
+
+  private endTerraformStroke(): void {
+    const stroke = this.terraformStroke;
+    if (!stroke) return;
+    this.terraformStroke = null;
+    this.dragging = false;
+    this.dragStart = null;
+    this.game?.finishTerraformStroke();
+    this.renderer?.markDirty();
+    if (stroke.applied > 0) {
+      modernSound.play('build');
+    }
+    this.emit();
+  }
+
+  /** Fırça yarıçapındaki karolar (dairesel fırça). */
+  private brushCells(center: GridPt): GridPt[] {
+    const size = this.terraformBrushSize;
+    const r = size <= 1 ? 0.5 : size * 0.5 + 0.15;
+    const out: GridPt[] = [];
+    const span = Math.ceil(r);
+    for (let dy = -span; dy <= span; dy++) {
+      for (let dx = -span; dx <= span; dx++) {
+        if (size > 1 && Math.hypot(dx, dy) > r) continue;
+        if (size <= 1 && (dx !== 0 || dy !== 0)) continue;
+        out.push({ x: center.x + dx, y: center.y + dy });
+      }
+    }
+    return out;
   }
 
   selectRoadType(roadType: ModernRoadType): void {
@@ -1805,6 +1895,7 @@ export class ModernController {
   }
 
   private resetGestureState(): void {
+    if (this.terraformStroke) this.endTerraformStroke();
     this.dragging = false;
     this.dragStart = null;
     this.dragPath = [];
@@ -2065,6 +2156,22 @@ export class ModernController {
         this.dragStart = pt;
         this.dragPath = [];
         this.dragPathSeen.clear();
+        if (CONTINUOUS_TERRAFORM.has(mode)) {
+          // Sürekli fırça darbesi: basılı tutuldukça uygulanır, tek Ctrl+Z ile geri alınır
+          this.terraformStrokeCost = 0;
+          this.terraformStroke = {
+            id: this.terraformStrokeSeq++,
+            target: g.getSurfaceHeight(pt.x, pt.y),
+            accum: 0,
+            applied: 0,
+          };
+          this.applyTerraformTick();
+          return;
+        }
+        if (mode === 'slope') {
+          this.setLivePreview(this.buildSlopePreview(pt, pt));
+          return;
+        }
         this.appendBrushCells(pt, this.terraformBrushSize);
         this.setLivePreview(this.buildTerraformPreview(this.dragPath, mode));
         return;
@@ -2312,6 +2419,20 @@ export class ModernController {
 
       case 'terraform': {
         const mode = this.tool.terraformMode ?? this.selectedTerraformMode;
+        if (this.terraformStroke) {
+          // Yeni karoya geçince hemen bir adım uygula (hızlı sürüklemede iz bırakır)
+          if (this.terraformStroke.accum >= TERRAFORM_TICK_SEC * 0.5) {
+            this.terraformStroke.accum = 0;
+            this.applyTerraformTick();
+          } else {
+            this.setLivePreview(this.buildTerraformPreview(this.brushCells(pt), mode));
+          }
+          return;
+        }
+        if (mode === 'slope' && this.dragStart) {
+          this.setLivePreview(this.buildSlopePreview(this.dragStart, pt));
+          return;
+        }
         this.appendBrushCells(pt, this.terraformBrushSize);
         this.setLivePreview(this.buildTerraformPreview(this.dragPath, mode));
         return;
@@ -2326,6 +2447,11 @@ export class ModernController {
   }
 
   private handlePointerUp(pt: GridPt, shift: boolean): void {
+    if (this.terraformStroke) {
+      this.endTerraformStroke();
+      if (this.hoveredCell) this.updateHoverPreview(this.hoveredCell);
+      return;
+    }
     const g = this.game;
     const start = this.dragStart;
     this.dragging = false;
@@ -2449,7 +2575,17 @@ export class ModernController {
 
       case 'terraform': {
         const mode = this.tool.terraformMode ?? this.selectedTerraformMode;
-        const res = g.terraformCells(mode, this.dragPath);
+        const res =
+          mode === 'slope'
+            ? g.terraformBrush({
+                mode: 'slope',
+                x: start.x,
+                y: start.y,
+                size: this.terraformBrushSize,
+                strength: this.terraformStrength,
+                slopeTo: pt,
+              })
+            : g.terraformCells(mode, this.dragPath);
         if (res.ok) {
           modernSound.play(mode === 'clear_trees' ? 'bulldoze' : 'build');
           this.renderer?.markDirty();
@@ -2595,15 +2731,7 @@ export class ModernController {
 
       case 'terraform': {
         const mode = this.tool.terraformMode ?? this.selectedTerraformMode;
-        const size = this.terraformBrushSize;
-        const half = Math.floor(size / 2);
-        const brush: GridPt[] = [];
-        for (let dy = 0; dy < size; dy++) {
-          for (let dx = 0; dx < size; dx++) {
-            brush.push({ x: pt.x + dx - half, y: pt.y + dy - half });
-          }
-        }
-        this.setLivePreview(this.buildTerraformPreview(brush, mode));
+        this.setLivePreview(this.buildTerraformPreview(this.brushCells(pt), mode));
         return;
       }
 
@@ -2670,8 +2798,22 @@ export class ModernController {
       });
     }
 
-    const cost = plan ? plan.cost : 0;
+    let cost = plan ? plan.cost : 0;
     const validNew = plan ? plan.newCount : 0;
+
+    // Yüzey yolu arazi eğimini izler: tesviye (kazı/dolgu) maliyeti ve en büyük eğim sınırı
+    let gradeTxt = '';
+    if (plan && plan.ok && validNew > 0) {
+      const grade = g.estimateRoadGrade(pts, plan);
+      if (!grade.ok) {
+        firstInvalid ??= `Yol eğimi çok dik (${grade.maxCut} birim kazı/dolgu gerekir). Eğim/Yumuşat aracıyla yamacı yumuşatın veya viyadük/tünel kullanın.`;
+        for (const c of cells) c.valid = false;
+      } else if (grade.cost > 0) {
+        cost += grade.cost;
+        gradeTxt = ` · tesviye ₵${grade.cost.toLocaleString('tr-TR')}`;
+      }
+    }
+
     if (plan && plan.ok && !g.state.options.unlimitedMoney && cost > g.state.money) {
       firstInvalid = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
       for (const c of cells) c.valid = false;
@@ -2692,8 +2834,8 @@ export class ModernController {
         ? `${overrideLabel} · ${elevLabel}`
         : overrideLabel
       : elevLabel
-        ? `${def.shortName} · ${elevLabel} · ${pts.length} karo (${validNew} yeni)`
-        : `${def.shortName} · ${pts.length} karo (${validNew} yeni)`;
+        ? `${def.shortName} · ${elevLabel} · ${pts.length} karo (${validNew} yeni)${gradeTxt}`
+        : `${def.shortName} · ${pts.length} karo (${validNew} yeni)${gradeTxt}`;
 
     return {
       kind: 'road',
@@ -3149,6 +3291,8 @@ export class ModernController {
       raise: 'Arazi Yükselt',
       lower: 'Arazi Alçalt',
       level: 'Arazi Düzle',
+      slope: 'Eğim Ver',
+      smooth: 'Yumuşat',
       trees: 'Ağaç Dik',
       clear_trees: 'Ağaç Kes',
     };
@@ -3185,6 +3329,31 @@ export class ModernController {
       }
     }
 
+    if (CONTINUOUS_TERRAFORM.has(mode) && pts.length > 0) {
+      // Canlı maliyet: bir fırça adımının tahmini (dryRun) + sürmekte olan darbenin toplamı
+      const center = this.hoveredCell ?? pts[Math.floor(pts.length / 2)];
+      const est = g.terraformBrush({
+        mode: mode as 'raise' | 'lower' | 'level' | 'smooth',
+        x: center.x,
+        y: center.y,
+        size: this.terraformBrushSize,
+        strength: this.terraformStrength,
+        targetHeight: this.terraformStroke?.target,
+        dryRun: true,
+      });
+      const strengthLabel = this.terraformStrength === 1 ? 'Hafif' : this.terraformStrength === 2 ? 'Orta' : 'Güçlü';
+      const hNow = g.getSurfaceHeight(center.x, center.y);
+      const strokeTxt = this.terraformStroke ? ` · Bu darbe ₵${this.terraformStrokeCost.toLocaleString('tr-TR')}` : '';
+      const targetTxt = mode === 'level' && this.terraformStroke ? ` → ${this.terraformStroke.target}` : '';
+      return {
+        kind: mode === 'lower' ? 'bulldoze' : 'zone',
+        cells,
+        cost: est.ok ? est.cost : 0,
+        label: `${modeLabels[mode]} · ${this.terraformBrushSize}× · ${strengthLabel} · Yükseklik ${hNow}${targetTxt} · ~₵${(est.ok ? est.cost : 0).toLocaleString('tr-TR')}/adım${strokeTxt}`,
+        invalidReason: validCount === 0 ? (firstInvalid ?? 'Uygulanabilecek uygun karo yok.') : est.ok ? undefined : est.reason,
+      };
+    }
+
     const cost = g.state.options.unlimitedMoney ? 0 : validCount * unitCost;
     if (!g.state.options.unlimitedMoney && cost > g.state.money) {
       firstInvalid = `Arazi düzenlemesi için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
@@ -3197,6 +3366,55 @@ export class ModernController {
       cost,
       label: `${modeLabels[mode]} · ${this.terraformBrushSize}×${this.terraformBrushSize} (${validCount} karo)`,
       invalidReason: validCount === 0 ? (firstInvalid ?? 'Uygulanabilecek uygun karo yok.') : firstInvalid,
+    };
+  }
+
+  /** Eğim aracı önizlemesi: iki nokta arasındaki rampa şeridi + maliyet. */
+  private buildSlopePreview(a: GridPt, b: GridPt): ModernPreviewState {
+    const g = this.game!;
+    const size = this.terraformBrushSize;
+    const r = size <= 1 ? 0.5 : size * 0.5 + 0.15;
+    const ax = a.x + 0.5;
+    const ay = a.y + 0.5;
+    const bx = b.x + 0.5;
+    const by = b.y + 0.5;
+    const lenSq = (bx - ax) ** 2 + (by - ay) ** 2;
+    const minX = Math.floor(Math.min(ax, bx) - r);
+    const maxX = Math.ceil(Math.max(ax, bx) + r);
+    const minY = Math.floor(Math.min(ay, by) - r);
+    const maxY = Math.ceil(Math.max(ay, by) + r);
+    const { w, occ, road } = g.state.grid;
+    const cells: ModernPreviewCell[] = [];
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        if (!g.isCellInBounds(x, y)) continue;
+        const px = x + 0.5;
+        const py = y + 0.5;
+        let t = lenSq > 0 ? ((px - ax) * (bx - ax) + (py - ay) * (by - ay)) / lenSq : 0;
+        t = Math.max(0, Math.min(1, t));
+        const d = Math.hypot(px - (ax + (bx - ax) * t), py - (ay + (by - ay) * t));
+        if (d > Math.max(0.5, r)) continue;
+        const idx = y * w + x;
+        cells.push({ x, y, valid: g.isCellUnlocked(x, y) && occ[idx] < 0 && road[idx] === 0 });
+      }
+    }
+    const est = g.terraformBrush({
+      mode: 'slope',
+      x: a.x,
+      y: a.y,
+      size,
+      strength: this.terraformStrength,
+      slopeTo: b,
+      dryRun: true,
+    });
+    const h0 = g.getSurfaceHeight(a.x, a.y);
+    const h1 = g.getSurfaceHeight(b.x, b.y);
+    return {
+      kind: 'zone',
+      cells,
+      cost: est.ok ? est.cost : 0,
+      label: `Eğim Ver · ${h0} → ${h1} · ${size}× şerit · ₵${(est.ok ? est.cost : 0).toLocaleString('tr-TR')}`,
+      invalidReason: est.ok || (a.x === b.x && a.y === b.y) ? undefined : est.reason,
     };
   }
 

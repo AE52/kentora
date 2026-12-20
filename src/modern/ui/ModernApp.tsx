@@ -6,10 +6,12 @@ import { ctl } from '../../controller';
 import { modernSound } from '../audio/modernSound';
 import {
   modernCtl,
+  TERRAFORM_BRUSH_SIZES,
   type ModernDayTimeMode,
   type ModernToolbarCategory,
 } from '../modernController';
 import { modernAssetUrl } from '../render/modernAssets';
+import { TERRAFORM_COST_PER_UNIT } from '../sim/terrain';
 import type { ModernFollowedVehicle } from '../render/modernRenderTypes';
 import {
   BUILDING_CATALOG,
@@ -135,9 +137,11 @@ const TERRAFORM_TOOLS: readonly {
   label: string;
   desc: string;
 }[] = [
-  { mode: 'raise', icon: '⬆', label: 'Yükselt', desc: 'Araziyi yükselt' },
-  { mode: 'lower', icon: '⬇', label: 'Alçalt', desc: 'Alçalt / su kanalı' },
-  { mode: 'level', icon: '═', label: 'Düzle', desc: 'Yüksekliği eşitle' },
+  { mode: 'raise', icon: '⬆', label: 'Yükselt', desc: 'Basılı tut: tepe yükselt' },
+  { mode: 'lower', icon: '⬇', label: 'Alçalt', desc: 'Basılı tut: kaz / deniz seviyesi altı su olur' },
+  { mode: 'level', icon: '═', label: 'Düzle', desc: 'İlk tıklanan yüksekliğe eşitle' },
+  { mode: 'slope', icon: '◢', label: 'Eğim', desc: 'Sürükle: iki nokta arasında rampa' },
+  { mode: 'smooth', icon: '〰', label: 'Yumuşat', desc: 'Basılı tut: sert kenarları yumuşat' },
   { mode: 'trees', icon: '🌲', label: 'Ağaç Dik', desc: 'Orman alanı oluştur' },
   { mode: 'clear_trees', icon: '🪓', label: 'Ağaç Kes', desc: 'Ormanı temizle' },
 ];
@@ -708,7 +712,7 @@ function ModernMapEditorBar() {
 
         {isTerraform && (
           <div class="mod-seg" title="Fırça Boyutu">
-            {([1, 3, 5] as const).map((sz) => (
+            {TERRAFORM_BRUSH_SIZES.map((sz) => (
               <button
                 key={sz}
                 type="button"
@@ -716,6 +720,24 @@ function ModernMapEditorBar() {
                 onClick={() => modernCtl.setTerraformBrushSize(sz)}
               >
                 {sz}×
+              </button>
+            ))}
+          </div>
+        )}
+        {isTerraform && (
+          <div class="mod-seg" title="Fırça Gücü">
+            {([
+              [1, 'Hafif'],
+              [2, 'Orta'],
+              [3, 'Güçlü'],
+            ] as const).map(([st, lbl]) => (
+              <button
+                key={st}
+                type="button"
+                class={modernCtl.terraformStrength === st ? 'active' : ''}
+                onClick={() => modernCtl.setTerraformStrength(st)}
+              >
+                {lbl}
               </button>
             ))}
           </div>
@@ -3589,7 +3611,7 @@ function ModernSubTray() {
             Fırça Boyutu
           </div>
           <div class="mod-submode-row">
-            {([1, 3, 5] as const).map((sz) => (
+            {TERRAFORM_BRUSH_SIZES.map((sz) => (
               <button
                 key={sz}
                 type="button"
@@ -3600,11 +3622,36 @@ function ModernSubTray() {
               </button>
             ))}
           </div>
+          <div class="mod-section-label" style={{ margin: '4px 0 2px', fontSize: '9.5px' }}>
+            Fırça Gücü
+          </div>
+          <div class="mod-submode-row">
+            {([
+              [1, 'Hafif'],
+              [2, 'Orta'],
+              [3, 'Güçlü'],
+            ] as const).map(([st, lbl]) => (
+              <button
+                key={st}
+                type="button"
+                class={'mod-submode-btn' + (modernCtl.terraformStrength === st ? ' active' : '')}
+                onClick={() => modernCtl.setTerraformStrength(st)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {modernCtl.terraformStrokeCost > 0 && (
+            <div class="mod-section-label" style={{ marginTop: '4px', fontSize: '9.5px' }}>
+              Son darbe: ₵{modernCtl.terraformStrokeCost.toLocaleString('tr-TR')} · Ctrl+Z geri al
+            </div>
+          )}
         </div>
 
         <div class="mod-item-strip">
           {TERRAFORM_TOOLS.map((tf) => {
             const active = t.kind === 'terraform' && activeMode === tf.mode;
+            const isHeightTool = tf.mode !== 'trees' && tf.mode !== 'clear_trees';
             const unitCost = TERRAFORM_COST_BY_MODE[tf.mode];
             return (
               <button
@@ -3617,7 +3664,9 @@ function ModernSubTray() {
                 <div class="mod-item-thumb mod-tf-thumb">{tf.icon}</div>
                 <div class="mod-item-info">
                   <span class="mod-item-name">{tf.label}</span>
-                  <span class="mod-item-meta">₵{unitCost}/karo</span>
+                  <span class="mod-item-meta">
+                    {isHeightTool ? `₵${TERRAFORM_COST_PER_UNIT}/birim` : `₵${unitCost}/karo`}
+                  </span>
                   <span class="mod-item-sub">{tf.desc}</span>
                 </div>
               </button>

@@ -111,7 +111,7 @@ export type ModernDistrictSpecialization =
   | 'leisure'
   | 'eco_res';
 
-export type ModernTerraformMode = 'raise' | 'lower' | 'level' | 'trees' | 'clear_trees';
+export type ModernTerraformMode = 'raise' | 'lower' | 'level' | 'slope' | 'smooth' | 'trees' | 'clear_trees';
 
 export type ModernSeason = 'spring' | 'summer' | 'autumn' | 'winter';
 

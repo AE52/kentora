@@ -15,6 +15,7 @@ import {
   roadLiftPxOnAxis,
 } from '../sim/roadElevation';
 import type { ModernGrid } from '../sim/types';
+import { terrainField } from './modernTerrain';
 
 export { ROAD_LEVEL_PX, ROAD_MAX_LIFT_PX };
 
@@ -22,13 +23,14 @@ export { ROAD_LEVEL_PX, ROAD_MAX_LIFT_PX };
 export const ELEVATED_CANVAS_PAD_TOP = ROAD_MAX_LIFT_PX + 18;
 
 /**
- * Arazi kabartmasının ekran yüksekliği (px). Arazi yükseklik çizimi (relief) eklendiğinde tek birleşme
- * noktası burasıdır: köprü ayak tabanları ve elektrik direkleri bu değeri kullanır. Önerilen ölçek:
- * ROAD_LEVEL_PX / ROAD_LEVEL_HEIGHT_UNITS = 14 / 8 = 1.75 px/birim (kot kademesiyle tutarlı).
- * Şu an zemin düz çizildiği için 0 döner.
+ * Arazi kabartmasının ekran yüksekliği (px): (gx,gy) karosunun merkezindeki zemin yüksekliği.
+ * Kaynak, renderer'ın kabartmalı arazi ağıyla aynı alandır (modernTerrain.terrainField; su karolarında
+ * su yüzeyi). Not: renderer'ın isoY()'si bu kaldırmayı zaten içerir; bu değer düz (flatIsoY) koordinata
+ * eklenecek mutlak zemin yüksekliğidir. Yol kotu kaldırmaları (roadElevLiftPx) yerel zemine görelidir.
  */
-export function terrainLiftPx(_grid: ModernGrid, _gx: number, _gy: number): number {
-  return 0;
+export function terrainLiftPx(grid: ModernGrid, gx: number, gy: number): number {
+  if (terrainField.w !== grid.w || terrainField.h !== grid.h) return 0;
+  return terrainField.zAt(gx + 0.5, gy + 0.5);
 }
 
 /** Komşu (nx,ny) karosundaki yolun, (x,y)→(nx,ny) adımı ekseninde ekran yüksekliği. */

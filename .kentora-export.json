@@ -1,6 +1,6 @@
 {
   "note": "scripts/export-kentora.mjs tarafından üretildi; bu listedeki dosyalar her dışa aktarımda yenilenir.",
-  "sourceCommit": "1b18344",
+  "sourceCommit": "1136a94",
   "files": [
     ".github/workflows/pages.yml",
     ".gitignore",
@@ -147,6 +147,7 @@
     "src/modern/render/modernLighting.ts",
     "src/modern/render/modernRenderer.ts",
     "src/modern/render/modernRenderTypes.ts",
+    "src/modern/render/modernTerrain.ts",
     "src/modern/render/modernTransit.ts",
     "src/modern/render/vehicleTraffic.ts",
     "src/modern/sim/catalog.ts",
@@ -154,6 +155,7 @@
     "src/modern/sim/modernGame.ts",
     "src/modern/sim/networks.ts",
     "src/modern/sim/roadElevation.ts",
+    "src/modern/sim/terrain.ts",
     "src/modern/sim/transitRoutes.ts",
     "src/modern/sim/types.ts",
     "src/modern/ui/ModernApp.css",
@@ -165,6 +167,7 @@
     "tests/modernLighting.test.ts",
     "tests/modernPower.test.ts",
     "tests/modernSim.test.ts",
+    "tests/modernTerrain.test.ts",
     "tests/modernTransit.test.ts",
     "tests/vehicleTraffic.test.ts",
     "tsconfig.json",

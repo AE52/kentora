@@ -1548,6 +1548,8 @@ export const TERRAFORM_COST_BY_MODE: Record<ModernTerraformMode, number> = {
   raise: 25,
   lower: 25,
   level: 20,
+  slope: 20,
+  smooth: 15,
   trees: 20,
   clear_trees: 15,
 };

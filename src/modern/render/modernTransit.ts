@@ -4,6 +4,7 @@
 import { Container, Graphics } from 'pixi.js';
 import { AXIS_EW, AXIS_NS, roadLiftPxOnAxis } from '../sim/roadElevation';
 import type { ModernCityState, ModernGrid, ModernTransitKind, ModernTransitLine } from '../sim/types';
+import { terrainField } from './modernTerrain';
 
 const HALF_W = 32;
 const HALF_H = 16;
@@ -11,8 +12,9 @@ const HALF_H = 16;
 function isoX(gx: number, gy: number): number {
   return (gx - gy) * HALF_W;
 }
+/** Zemin kabartmasını izleyen izometrik Y (durak, ray ve hat çizgileri araziye oturur). */
 function isoY(gx: number, gy: number): number {
-  return (gx + gy) * HALF_H;
+  return (gx + gy) * HALF_H - terrainField.zAt(gx, gy);
 }
 
 export function parseLineColor(c: string | number | undefined, kind: ModernTransitKind): number {
@@ -376,6 +378,11 @@ export class ModernTransitView {
   resetCache(): void {
     this.lastStaticSig = '';
     this.lastLineSig = '';
+  }
+
+  /** Arazi kabartması değişti: durak/ray/hat çizimini yeniden kur (araçlar ve hat imzası korunur). */
+  invalidateGeometry(): void {
+    this.lastStaticSig = '';
   }
 
   // --- Zemin: raylar + duraklar ---
