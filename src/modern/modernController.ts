@@ -62,9 +62,11 @@ import {
   longestWaterSpan,
   roadElevCode,
   roadElevLevel,
-  roadLevelLabel,
   type RoadPlanCell,
 } from './sim/roadElevation';
+import { catText } from './i18n/catalogText';
+import { fmtNum, onLangChange, t, tm, type TMsg } from './i18n/i18n';
+import { disasterName, resultReason, roadLevelText } from './i18n/simText';
 
 export type ModernToolKind =
   | 'inspect'
@@ -142,13 +144,10 @@ const DAYS_PER_SEC: Record<0 | 1 | 2 | 3, number> = {
 const ROAD_ZONE_MAX_DIST = 4;
 const POWER_WIRE_SPAN_COST = 10;
 
-const TRANSIT_KIND_NAMES: Record<ModernTransitKind, string> = {
-  bus: 'Otobüs Hattı',
-  tram: 'Tramvay Hattı',
-  metro: 'Metro Hattı',
-  train: 'Tren Hattı',
-  ferry: 'Vapur Hattı',
-};
+/** Hat türünün etkin dildeki adı (önizleme ipucu ve bildirimler için). */
+function transitKindName(kind: ModernTransitKind): string {
+  return t(`ctrl.transit.kind.${kind}`);
+}
 
 const TRANSIT_DRAFT_COLORS: Record<ModernTransitKind, number> = {
   bus: 0x38bdf8,
@@ -158,13 +157,22 @@ const TRANSIT_DRAFT_COLORS: Record<ModernTransitKind, number> = {
   ferry: 0x06b6d4,
 };
 
-const TRANSIT_STOP_HINT: Record<ModernTransitKind, string> = {
-  bus: 'yol karosuna tıklayın',
-  tram: 'yol karosuna tıklayın; raylar yola döşenir',
-  metro: 'yol veya boş arsaya istasyon girişi',
-  train: 'Şehir Tren Garı üzerine tıklayın',
-  ferry: 'Vapur İskelesi üzerine tıklayın',
-};
+/** Hat türüne göre ilk durak ipucu (etkin dilde). */
+function transitStopHint(kind: ModernTransitKind): string {
+  return t(`ctrl.transit.stopHint.${kind}`);
+}
+
+/**
+ * Güzergâh bölümü hatasını gerçek durak numaralarıyla yazar. Simülasyon iki duraklık önizlemede
+ * "Durak 1 → Durak 2" üretir; mesajda a/b parametreleri varsa onlar, yoksa metin içindeki numaralar değiştirilir.
+ */
+function transitSegmentReason(seg: { reason?: string; reasonMsg?: TMsg }, from: number): string {
+  const m = seg.reasonMsg;
+  if (m?.p && m.p.a !== undefined && m.p.b !== undefined) {
+    return tm({ k: m.k, p: { ...m.p, a: String(from), b: String(from + 1) } }, seg.reason ?? '');
+  }
+  return resultReason(seg).replace(/(\S+) 1 → (\S+) 2/, `$1 ${from} → $2 ${from + 1}`);
+}
 
 /** İki nokta arasında kopuksuz (4-komşulu) karo çizgisi üretir. */
 function rasterLine4(x0: number, y0: number, x1: number, y1: number): GridPt[] {
@@ -326,7 +334,7 @@ export class ModernController {
   weatherPreview: ModernWeatherCondition | null = null;
   photoFlashText: string | null = null;
   mapEditorMode = false;
-  editorMapName = 'Yeni Özel Harita';
+  editorMapName = t('ctrl.editor.defaultMapName');
   editorMapId: string | null = null;
   assetsReady = false;
   assetsLoading = false;
@@ -367,6 +375,16 @@ export class ModernController {
 
   constructor() {
     ctl.registerModernUnmount(() => this.unmount());
+    // Dil değişince denetleyicinin tuttuğu önizleme metinlerini yeniden üret ve arayüzü yenile
+    onLangChange(() => this.refreshForLanguage());
+  }
+
+  /** Etkin dil değişti: canlı önizleme etiketini yeniden hesapla ve abonelere bildir. */
+  private refreshForLanguage(): void {
+    if (this.game && this.hoveredCell && !this.dragging) {
+      this.updateHoverPreview(this.hoveredCell);
+    }
+    this.emit();
   }
 
   subscribe(fn: () => void): () => void {
@@ -563,7 +581,7 @@ export class ModernController {
       game.state.cityName = trimmed.slice(0, 32);
     }
     await this.mountGame(game, false);
-    this.toast(`${game.state.cityName} kuruldu! Yol, elektrik ve suyla başlayın.`, 'ok');
+    this.toast(t('ctrl.city.founded', { city: game.state.cityName }), 'ok');
   }
 
   async startMapEditor(baseMapId: ModernMapId, customMap?: ModernCustomMapData): Promise<void> {
@@ -579,10 +597,10 @@ export class ModernController {
     });
     game.setSpeed(0);
     await this.mountGame(game, true, {
-      name: customMap ? customMap.name : `${game.state.cityName} (Özel)`,
+      name: customMap ? customMap.name : t('ctrl.editor.customName', { city: game.state.cityName }),
       id: customMap?.id ?? null,
     });
-    this.toast('Harita Düzenleyici hazır! Araziyi şekillendirin, ağaç/otoyol ekleyip kaydedin.', 'info');
+    this.toast(t('ctrl.editor.ready'), 'info');
   }
 
   setEditorMapName(name: string): void {
@@ -599,13 +617,13 @@ export class ModernController {
 
   saveEditorMap(): ModernCustomMapData | null {
     if (!this.game) return null;
-    const cleanName = this.editorMapName.trim() || 'Özel Harita';
+    const cleanName = this.editorMapName.trim() || t('ctrl.editor.fallbackMapName');
     this.editorMapName = cleanName;
     const exported = this.game.exportCustomMap(cleanName, this.editorMapId ?? undefined);
     const saved = saveCustomMap(exported);
     this.editorMapId = saved.id;
     modernSound.play('milestone');
-    this.toast(`"${saved.name}" özel haritası kaydedildi!`, 'ok');
+    this.toast(t('ctrl.editor.saved', { name: saved.name }), 'ok');
     this.emit();
     return saved;
   }
@@ -636,13 +654,13 @@ export class ModernController {
     const loaded = ModernGame.load();
     if (!loaded) {
       modernSound.play('error');
-      this.toast('Kayıtlı modern şehir okunamadı.', 'err');
+      this.toast(t('ctrl.save.loadFailed'), 'err');
       return false;
     }
     modernSound.unlock();
     modernSound.play('click');
     await this.mountGame(loaded, false);
-    this.toast(`${loaded.state.cityName} kaydı yüklendi.`, 'ok');
+    this.toast(t('ctrl.save.loaded', { city: loaded.state.cityName }), 'ok');
     return true;
   }
 
@@ -652,10 +670,10 @@ export class ModernController {
     if (!silent) {
       if (ok) {
         modernSound.play('milestone');
-        this.toast('Şehir kaydedildi.', 'ok');
+        this.toast(t('ctrl.save.ok'), 'ok');
       } else {
         modernSound.play('error');
-        this.toast('Şehir kaydedilemedi (depolama erişimi kapalı).', 'err');
+        this.toast(t('ctrl.save.failed'), 'err');
       }
     }
     return ok;
@@ -862,11 +880,11 @@ export class ModernController {
             modernSound.play('milestone');
             this.milestoneBanner = {
               index: ms.index,
-              name: ms.name,
+              name: catText('ms', ms.index),
               pop: ms.pop,
               grant: ms.grant,
               tileGrants: ms.tileGrants,
-              summary: ms.summary,
+              summary: catText('ms', ms.index, 'summary'),
             };
             if (this.milestoneTimer !== null) {
               clearTimeout(this.milestoneTimer);
@@ -1054,7 +1072,7 @@ export class ModernController {
       modernSound.updateAmbience(this.computeAmbienceParams());
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Hava durumu güncellenemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.weather.failed'), 'err');
     }
     this.emit();
   }
@@ -1089,7 +1107,7 @@ export class ModernController {
     try {
       const app = ctl.app;
       if (!app?.canvas) {
-        this.toast('Ekran görüntüsü alınamadı (tuval hazır değil).', 'err');
+        this.toast(t('ctrl.photo.noCanvas'), 'err');
         return;
       }
       try {
@@ -1098,18 +1116,19 @@ export class ModernController {
         // mevcut kareyle devam et
       }
       const dataUrl = app.canvas.toDataURL('image/png');
-      const citySlug = (this.game?.state.cityName ?? 'serbest-sehir')
+      const filePrefix = t('ctrl.photo.filePrefix');
+      const citySlug = (this.game?.state.cityName ?? filePrefix)
         .toLowerCase()
         .replace(/[^a-z0-9ğüşöçı]+/gi, '-')
-        .replace(/^-+|-+$/g, '') || 'sehir';
+        .replace(/^-+|-+$/g, '') || t('ctrl.photo.fileFallback');
       const a = document.createElement('a');
       a.href = dataUrl;
-      a.download = `serbest-sehir-${citySlug}-${Date.now()}.png`;
+      a.download = `${filePrefix}-${citySlug}-${Date.now()}.png`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
 
-      this.photoFlashText = '📸 PNG indirildi!';
+      this.photoFlashText = t('ctrl.photo.downloaded');
       if (this.photoFlashTimer !== null) clearTimeout(this.photoFlashTimer);
       this.photoFlashTimer = setTimeout(() => {
         this.photoFlashText = null;
@@ -1119,7 +1138,7 @@ export class ModernController {
       this.emit();
     } catch {
       modernSound.play('error');
-      this.toast('PNG görüntüsü oluşturulamadı.', 'err');
+      this.toast(t('ctrl.photo.failed'), 'err');
     }
   }
 
@@ -1134,10 +1153,10 @@ export class ModernController {
       modernSound.play('disaster');
       this.renderer?.markDirty();
       modernSound.updateAmbience(this.computeAmbienceParams());
-      this.toast(`⚠ Afet başladı: ${dis?.name ?? kind}`, 'warn');
+      this.toast(t('ctrl.disaster.started', { name: disasterName(dis?.kind ?? kind, dis?.name ?? kind) }), 'warn');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Afet tetiklenemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.disaster.failed'), 'err');
     }
     this.emit();
   }
@@ -1162,7 +1181,7 @@ export class ModernController {
   followRandomVehicle(): void {
     if (!this.renderer?.followRandomVehicle) {
       modernSound.play('error');
-      this.toast('Araç takip kamerası kullanılamıyor.', 'warn');
+      this.toast(t('ctrl.follow.unavailable'), 'warn');
       return;
     }
     const v = this.renderer.followRandomVehicle();
@@ -1174,7 +1193,7 @@ export class ModernController {
       modernSound.play('click');
     } else {
       modernSound.play('error');
-      this.toast('Şehirde takip edilecek aktif araç henüz yok. Önce yol ve imar kurun.', 'warn');
+      this.toast(t('ctrl.follow.none'), 'warn');
     }
     this.emit();
   }
@@ -1199,10 +1218,10 @@ export class ModernController {
       if (this.hoveredCell) {
         this.updateHoverPreview(this.hoveredCell);
       }
-      this.toast('Son işlem geri alındı.', 'info');
+      this.toast(t('ctrl.undo.done'), 'info');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Geri alınacak işlem bulunmuyor.', 'warn');
+      this.toast(resultReason(res, 'ctrl.undo.nothing'), 'warn');
     }
     this.emit();
   }
@@ -1253,10 +1272,10 @@ export class ModernController {
     const res = this.game.takeLoan(loanId);
     if (res.ok) {
       modernSound.play('milestone');
-      this.toast('Belediye kredisi hesaba aktarıldı.', 'ok');
+      this.toast(t('ctrl.loan.taken'), 'ok');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Kredi kullanılamadı.', 'err');
+      this.toast(resultReason(res, 'ctrl.loan.takeFailed'), 'err');
     }
     this.emit();
   }
@@ -1266,10 +1285,10 @@ export class ModernController {
     const res = this.game.repayLoan(loanId);
     if (res.ok) {
       modernSound.play('milestone');
-      this.toast(`Kredi erken kapatıldı (−₵${res.cost.toLocaleString('tr-TR')}).`, 'ok');
+      this.toast(t('ctrl.loan.repaid', { cost: res.cost }), 'ok');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Kredi kapatılamadı.', 'err');
+      this.toast(resultReason(res, 'ctrl.loan.repayFailed'), 'err');
     }
     this.emit();
   }
@@ -1311,7 +1330,7 @@ export class ModernController {
     const kind = this.tool.transitKind ?? 'bus';
     if (this.transitStops.length < 2) {
       modernSound.play('error');
-      this.toast('Hattı bitirmek için haritada en az 2 durak seçin.', 'warn');
+      this.toast(t('ctrl.transit.needTwoStops'), 'warn');
       return;
     }
     const res = this.game.createTransitLine(kind, this.transitStops);
@@ -1320,7 +1339,7 @@ export class ModernController {
       this.transitStops = [];
       this.renderer?.markDirty();
       this.toast(
-        `${TRANSIT_KIND_NAMES[kind]} kuruldu (${res.count ?? 0} durak · −₵${res.cost.toLocaleString('tr-TR')}).`,
+        t('ctrl.transit.created', { kind: transitKindName(kind), stops: String(res.count ?? 0), cost: res.cost }),
         'ok',
       );
       if (this.hoveredCell) {
@@ -1330,7 +1349,7 @@ export class ModernController {
       }
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Toplu taşıma hattı kurulamadı.', 'err');
+      this.toast(resultReason(res, 'ctrl.transit.createFailed'), 'err');
     }
     this.emit();
   }
@@ -1343,7 +1362,7 @@ export class ModernController {
       this.renderer?.markDirty();
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Araç sayısı değiştirilemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.transit.vehiclesFailed'), 'err');
     }
     this.emit();
   }
@@ -1354,10 +1373,10 @@ export class ModernController {
     if (res.ok) {
       modernSound.play('bulldoze');
       this.renderer?.markDirty();
-      this.toast('Toplu taşıma hattı kaldırıldı.', 'info');
+      this.toast(t('ctrl.transit.removed'), 'info');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Hat kaldırılamadı.', 'err');
+      this.toast(resultReason(res, 'ctrl.transit.removeFailed'), 'err');
     }
     this.emit();
   }
@@ -1386,10 +1405,10 @@ export class ModernController {
       this.activeCategory = null;
       this.setTool({ kind: 'district', districtId: res.districtId });
       this.renderer?.markDirty();
-      this.toast('Yeni mahalle oluşturuldu — haritada sürükleyerek boyayın.', 'ok');
+      this.toast(t('ctrl.district.created'), 'ok');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Mahalle oluşturulamadı.', 'err');
+      this.toast(resultReason(res, 'ctrl.district.createFailed'), 'err');
     }
     this.emit();
   }
@@ -1418,10 +1437,10 @@ export class ModernController {
     if (res.ok) {
       modernSound.play('click');
       this.renderer?.markDirty();
-      this.toast('Mahalle adı güncellendi.', 'ok');
+      this.toast(t('ctrl.district.renamed'), 'ok');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Mahalle adı değiştirilemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.district.renameFailed'), 'err');
     }
     this.emit();
   }
@@ -1434,7 +1453,7 @@ export class ModernController {
       this.renderer?.markDirty();
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Politika güncellenemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.district.policyFailed'), 'err');
     }
     this.emit();
   }
@@ -1447,7 +1466,7 @@ export class ModernController {
       this.renderer?.markDirty();
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Mahalle uzmanlaşması değiştirilemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.district.specFailed'), 'err');
     }
     this.emit();
   }
@@ -1464,10 +1483,10 @@ export class ModernController {
         this.setTool({ kind: 'inspect' });
       }
       this.renderer?.markDirty();
-      this.toast('Mahalle silindi.', 'info');
+      this.toast(t('ctrl.district.deleted'), 'info');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Mahalle silinemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.district.deleteFailed'), 'err');
     }
     this.emit();
   }
@@ -1505,11 +1524,11 @@ export class ModernController {
       modernSound.play(res.cost > 0 ? 'road' : 'click');
       this.renderer?.markDirty();
       if (res.cost > 0) {
-        this.toast(`Dönel kavşak kuruldu (−₵${res.cost.toLocaleString('tr-TR')}).`, 'ok');
+        this.toast(t('ctrl.junction.roundabout', { cost: res.cost }), 'ok');
       }
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Kavşak ayarı uygulanamadı.', 'err');
+      this.toast(resultReason(res, 'ctrl.junction.failed'), 'err');
     }
     this.emit();
   }
@@ -1528,10 +1547,10 @@ export class ModernController {
       this.selectedBuildingId = null;
       this.renderer?.setSelectedBuildingId(null);
       this.renderer?.markDirty();
-      this.toast('Yapı yıkıldı.', 'info');
+      this.toast(t('ctrl.bld.demolished'), 'info');
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Yapı yıkılamadı.', 'err');
+      this.toast(resultReason(res, 'ctrl.bld.demolishFailed'), 'err');
     }
     this.emit();
   }
@@ -1695,7 +1714,7 @@ export class ModernController {
       this.setLivePreview(this.buildTerraformPreview(this.brushCells(pt), mode));
     } else if (res.cost > 0 || /bütçe/.test(res.reason ?? '')) {
       // Para bitti: darbeyi sonlandır
-      this.toast(res.reason ?? 'Arazi düzenlenemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.terraform.failed'), 'err');
       this.endTerraformStroke();
     }
   }
@@ -2192,7 +2211,7 @@ export class ModernController {
           this.emit();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Yapı yerleştirilemedi.', 'err');
+          this.toast(resultReason(res, 'ctrl.bld.placeFailed'), 'err');
         }
         return;
       }
@@ -2205,12 +2224,12 @@ export class ModernController {
         if (res.ok) {
           modernSound.play('milestone');
           this.renderer?.markDirty();
-          this.toast(`Yeni harita karesi açıldı! (−${res.cost.toLocaleString('tr-TR')} ₵)`, 'ok');
+          this.toast(t('ctrl.tile.bought', { cost: res.cost }), 'ok');
           this.updateHoverPreview(pt);
           this.emit();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Harita karesi satın alınamadı.', 'err');
+          this.toast(resultReason(res, 'ctrl.tile.buyFailed'), 'err');
         }
         return;
       }
@@ -2243,7 +2262,7 @@ export class ModernController {
             this.emit();
           } else {
             modernSound.play('error');
-            this.toast(res.reason ?? 'İmar doldurulamadı.', 'err');
+            this.toast(resultReason(res, 'ctrl.zone.fillFailed'), 'err');
           }
           return;
         }
@@ -2284,7 +2303,7 @@ export class ModernController {
     if (this.curvePoints.length === 0) {
       this.curvePoints = [pt];
       modernSound.play('click');
-      this.setLivePreview(this.buildRoadPreview([pt], rType, null, 'Eğri (1/3): Büküm kontrol noktasını tıklayın'));
+      this.setLivePreview(this.buildRoadPreview([pt], rType, null, t('ctrl.road.curve1')));
       return;
     }
 
@@ -2292,7 +2311,7 @@ export class ModernController {
       this.curvePoints.push(pt);
       modernSound.play('click');
       const cells = rasterLine4(this.curvePoints[0].x, this.curvePoints[0].y, pt.x, pt.y);
-      this.setLivePreview(this.buildRoadPreview(cells, rType, pt, 'Eğri (2/3): Bitiş noktasını tıklayın'));
+      this.setLivePreview(this.buildRoadPreview(cells, rType, pt, t('ctrl.road.curve2End')));
       return;
     }
 
@@ -2313,7 +2332,7 @@ export class ModernController {
       this.emit();
     } else {
       modernSound.play('error');
-      this.toast(res.reason ?? 'Eğri yol inşa edilemedi.', 'err');
+      this.toast(resultReason(res, 'ctrl.road.curveFailed'), 'err');
       this.updateHoverPreview(pt);
     }
   }
@@ -2483,7 +2502,7 @@ export class ModernController {
           this.renderer?.markDirty();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Yol inşa edilemedi.', 'err');
+          this.toast(resultReason(res, 'ctrl.road.buildFailed'), 'err');
         }
         break;
       }
@@ -2495,10 +2514,10 @@ export class ModernController {
         if (res.ok) {
           modernSound.play('road');
           this.renderer?.markDirty();
-          this.toast(`${res.count ?? 0} yol karosu yükseltildi (−${res.cost.toLocaleString('tr-TR')} ₵).`, 'ok');
+          this.toast(t('ctrl.road.upgraded', { n: String(res.count ?? 0), cost: res.cost }), 'ok');
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Yol yükseltilemedi.', 'err');
+          this.toast(resultReason(res, 'ctrl.road.upgradeFailed'), 'err');
         }
         break;
       }
@@ -2509,10 +2528,10 @@ export class ModernController {
         if (res.ok) {
           modernSound.play('click');
           this.renderer?.markDirty();
-          this.toast(`${res.count ?? 0} tek yönlü yolun akış yönü çevrildi.`, 'ok');
+          this.toast(t('ctrl.road.flipped', { n: String(res.count ?? 0) }), 'ok');
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Yön çevrilemedi.', 'err');
+          this.toast(resultReason(res, 'ctrl.road.flipFailed'), 'err');
         }
         break;
       }
@@ -2527,7 +2546,7 @@ export class ModernController {
           this.renderer?.markDirty();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'İmar uygulanamadı.', 'err');
+          this.toast(resultReason(res, 'ctrl.zone.failed'), 'err');
         }
         break;
       }
@@ -2541,7 +2560,7 @@ export class ModernController {
           this.renderer?.markDirty();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Elektrik hattı çekilemedi.', 'err');
+          this.toast(resultReason(res, 'ctrl.power.failed'), 'err');
         }
         break;
       }
@@ -2555,7 +2574,7 @@ export class ModernController {
           this.renderer?.markDirty();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Su/kanalizasyon borusu döşenemedi.', 'err');
+          this.toast(resultReason(res, 'ctrl.pipe.failed'), 'err');
         }
         break;
       }
@@ -2568,7 +2587,7 @@ export class ModernController {
           this.renderer?.markDirty();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Mahalle alanı boyanamadı.', 'err');
+          this.toast(resultReason(res, 'ctrl.district.paintFailed'), 'err');
         }
         break;
       }
@@ -2591,7 +2610,7 @@ export class ModernController {
           this.renderer?.markDirty();
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Arazi düzenlenemedi.', 'err');
+          this.toast(resultReason(res, 'ctrl.terraform.failed'), 'err');
         }
         break;
       }
@@ -2617,7 +2636,7 @@ export class ModernController {
           }
         } else {
           modernSound.play('error');
-          this.toast(res.reason ?? 'Yıkılacak yapı bulunamadı.', 'err');
+          this.toast(resultReason(res, 'ctrl.bulldoze.failed'), 'err');
         }
         break;
       }
@@ -2657,11 +2676,11 @@ export class ModernController {
         const mode = this.tool.roadDrawMode ?? this.roadDrawMode;
         if (mode === 'curve' && this.curvePoints.length === 1) {
           const cells = rasterLine4(this.curvePoints[0].x, this.curvePoints[0].y, pt.x, pt.y);
-          this.setLivePreview(this.buildRoadPreview(cells, rType, pt, 'Eğri (2/3): Kontrol noktasını tıklayın'));
+          this.setLivePreview(this.buildRoadPreview(cells, rType, pt, t('ctrl.road.curve2Control')));
         } else if (mode === 'curve' && this.curvePoints.length === 2) {
           const [p0, p1] = this.curvePoints;
           const cells = rasterQuadraticBezier(p0, p1, pt);
-          this.setLivePreview(this.buildRoadPreview(cells, rType, p1, 'Eğri (3/3): Bitiş noktasını tıklayın'));
+          this.setLivePreview(this.buildRoadPreview(cells, rType, p1, t('ctrl.road.curve3')));
         } else {
           this.setLivePreview(this.buildRoadPreview([pt], rType));
         }
@@ -2757,7 +2776,7 @@ export class ModernController {
     const { w, occ } = g.state.grid;
     const unlocked = g.isMilestoneUnlocked(def.unlockMilestone);
     const lockReason = !unlocked
-      ? `${def.name} için ${MODERN_MILESTONES[def.unlockMilestone].pop.toLocaleString('tr-TR')} nüfus gereklidir.`
+      ? t('ctrl.prev.needPop', { name: catText('road', roadType), pop: MODERN_MILESTONES[def.unlockMilestone].pop })
       : undefined;
 
     // Önizleme ve inşa aynı kot planını kullanır (köprü / viyadük / tünel / rampa / katlı kesişim)
@@ -2766,7 +2785,7 @@ export class ModernController {
     if (plan) for (const pc of plan.cells) planByIdx.set(pc.idx, pc);
 
     const cells: ModernPreviewCell[] = [];
-    let firstInvalid: string | undefined = lockReason ?? (plan && !plan.ok ? plan.reason : undefined);
+    let firstInvalid: string | undefined = lockReason ?? (plan && !plan.ok ? resultReason(plan) : undefined);
 
     for (const { x, y } of pts) {
       if (!g.isCellInBounds(x, y)) continue;
@@ -2775,14 +2794,14 @@ export class ModernController {
         continue;
       }
       if (!g.isCellUnlocked(x, y)) {
-        const r = 'Kilitli harita karesi içinde kalıyor.';
+        const r = t('ctrl.prev.lockedTile');
         firstInvalid ??= r;
         cells.push({ x, y, valid: false, reason: r, level });
         continue;
       }
       const idx = y * w + x;
       if (occ[idx] >= 0) {
-        const r = 'Mevcut bina üzerine yol çizilemez; önce yıkmalısınız.';
+        const r = t('ctrl.prev.roadOverBuilding');
         firstInvalid ??= r;
         cells.push({ x, y, valid: false, reason: r, level });
         continue;
@@ -2792,7 +2811,7 @@ export class ModernController {
         x,
         y,
         valid: !!plan && plan.ok,
-        reason: plan && !plan.ok ? plan.reason : undefined,
+        reason: plan && !plan.ok ? resultReason(plan) : undefined,
         level: pc ? pc.level : level,
         crossing: pc?.crossing,
       });
@@ -2806,27 +2825,27 @@ export class ModernController {
     if (plan && plan.ok && validNew > 0) {
       const grade = g.estimateRoadGrade(pts, plan);
       if (!grade.ok) {
-        firstInvalid ??= `Yol eğimi çok dik (${grade.maxCut} birim kazı/dolgu gerekir). Eğim/Yumuşat aracıyla yamacı yumuşatın veya viyadük/tünel kullanın.`;
+        firstInvalid ??= t('ctrl.prev.roadTooSteep', { cut: String(grade.maxCut) });
         for (const c of cells) c.valid = false;
       } else if (grade.cost > 0) {
         cost += grade.cost;
-        gradeTxt = ` · tesviye ₵${grade.cost.toLocaleString('tr-TR')}`;
+        gradeTxt = t('ctrl.prev.grading', { cost: grade.cost });
       }
     }
 
     if (plan && plan.ok && !g.state.options.unlimitedMoney && cost > g.state.money) {
-      firstInvalid = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      firstInvalid = t('ctrl.prev.noMoney', { cost });
       for (const c of cells) c.valid = false;
     }
 
     // Etiket: hedef kot + otomatik yapılar
     const parts: string[] = [];
-    if (level !== 0) parts.push(roadLevelLabel(level));
+    if (level !== 0) parts.push(roadLevelText(level));
     if (plan && plan.ok) {
-      if (plan.bridgeCount > 0) parts.push(`${plan.bridgeCount} köprü`);
-      if (level === 0 && plan.viaductCount > 0) parts.push(`${plan.viaductCount} viyadük`);
-      if (plan.rampCount > 0) parts.push(`${plan.rampCount} rampa`);
-      if (plan.crossingCount > 0) parts.push(`${plan.crossingCount} katlı geçit`);
+      if (plan.bridgeCount > 0) parts.push(t('ctrl.prev.bridges', { n: String(plan.bridgeCount) }));
+      if (level === 0 && plan.viaductCount > 0) parts.push(t('ctrl.prev.viaducts', { n: String(plan.viaductCount) }));
+      if (plan.rampCount > 0) parts.push(t('ctrl.prev.ramps', { n: String(plan.rampCount) }));
+      if (plan.crossingCount > 0) parts.push(t('ctrl.prev.crossings', { n: String(plan.crossingCount) }));
     }
     const elevLabel = parts.join(' · ');
     const label = overrideLabel
@@ -2834,8 +2853,19 @@ export class ModernController {
         ? `${overrideLabel} · ${elevLabel}`
         : overrideLabel
       : elevLabel
-        ? `${def.shortName} · ${elevLabel} · ${pts.length} karo (${validNew} yeni)${gradeTxt}`
-        : `${def.shortName} · ${pts.length} karo (${validNew} yeni)${gradeTxt}`;
+        ? t('ctrl.prev.roadLabelElev', {
+            road: catText('road', roadType, 'shortName'),
+            elev: elevLabel,
+            n: String(pts.length),
+            new: String(validNew),
+            grade: gradeTxt,
+          })
+        : t('ctrl.prev.roadLabel', {
+            road: catText('road', roadType, 'shortName'),
+            n: String(pts.length),
+            new: String(validNew),
+            grade: gradeTxt,
+          });
 
     return {
       kind: 'road',
@@ -2853,13 +2883,13 @@ export class ModernController {
     const e = res.elevation;
     if (!e) return;
     const parts: string[] = [];
-    if (e.bridge > 0) parts.push(`${e.bridge} karo köprü`);
-    if (e.viaduct > 0) parts.push(`${e.viaduct} karo viyadük`);
-    if (e.tunnel > 0) parts.push(`${e.tunnel} karo tünel`);
-    if (e.ramp > 0) parts.push(`${e.ramp} rampa`);
-    if (e.crossing > 0) parts.push(`${e.crossing} katlı geçit (kavşaksız)`);
+    if (e.bridge > 0) parts.push(t('ctrl.elev.bridgeTiles', { n: String(e.bridge) }));
+    if (e.viaduct > 0) parts.push(t('ctrl.elev.viaductTiles', { n: String(e.viaduct) }));
+    if (e.tunnel > 0) parts.push(t('ctrl.elev.tunnelTiles', { n: String(e.tunnel) }));
+    if (e.ramp > 0) parts.push(t('ctrl.prev.ramps', { n: String(e.ramp) }));
+    if (e.crossing > 0) parts.push(t('ctrl.elev.crossingsNoJunction', { n: String(e.crossing) }));
     if (parts.length > 0) {
-      this.toast(`${parts.join(' · ')} inşa edildi (−${res.cost.toLocaleString('tr-TR')} ₵).`, 'ok');
+      this.toast(t('ctrl.elev.built', { parts: parts.join(' · '), cost: res.cost }), 'ok');
     }
   }
 
@@ -2894,11 +2924,11 @@ export class ModernController {
 
     let invalidReason: string | undefined;
     if (!unlocked) {
-      invalidReason = `${targetDef.name} için ${MODERN_MILESTONES[targetDef.unlockMilestone].pop.toLocaleString('tr-TR')} nüfus gereklidir.`;
+      invalidReason = t('ctrl.prev.needPop', { name: catText('road', roadType), pop: MODERN_MILESTONES[targetDef.unlockMilestone].pop });
     } else if (validCount === 0) {
-      invalidReason = 'Yükseltilebilecek farklı türde mevcut yol yok.';
+      invalidReason = t('ctrl.prev.noUpgradable');
     } else if (!g.state.options.unlimitedMoney && cost > g.state.money) {
-      invalidReason = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      invalidReason = t('ctrl.prev.noMoney', { cost });
       for (const c of cells) c.valid = false;
     }
 
@@ -2907,7 +2937,7 @@ export class ModernController {
       cells,
       cost,
       roadType,
-      label: `Yol Yükselt → ${targetDef.shortName} (${validCount} karo)`,
+      label: t('ctrl.prev.upgradeLabel', { road: catText('road', roadType, 'shortName'), n: String(validCount) }),
       invalidReason,
     };
   }
@@ -2932,8 +2962,8 @@ export class ModernController {
       kind: 'flip',
       cells,
       cost: 0,
-      label: `Tek Yön Çevir (${validCount} karo)`,
-      invalidReason: validCount === 0 ? 'Tek yönlü cadde veya otoyol rampası seçin.' : undefined,
+      label: t('ctrl.prev.flipLabel', { n: String(validCount) }),
+      invalidReason: validCount === 0 ? t('ctrl.prev.flipPick') : undefined,
     };
   }
 
@@ -2948,7 +2978,7 @@ export class ModernController {
 
     if (zoneType !== 'none' && !unlocked) {
       const zdef = ZONE_CATALOG[zoneType];
-      firstInvalid = `${zdef.name} için ${MODERN_MILESTONES[zdef.unlockMilestone].pop.toLocaleString('tr-TR')} nüfus gereklidir.`;
+      firstInvalid = t('ctrl.prev.needPop', { name: catText('zone', zoneType), pop: MODERN_MILESTONES[zdef.unlockMilestone].pop });
     }
 
     for (const { x, y } of pts) {
@@ -2959,7 +2989,7 @@ export class ModernController {
         continue;
       }
       if (!g.isCellUnlocked(x, y)) {
-        const r = 'Kilitli harita karesine imar uygulanamaz.';
+        const r = t('ctrl.prev.zoneLocked');
         firstInvalid ??= r;
         cells.push({ x, y, valid: false, reason: r });
         continue;
@@ -2971,7 +3001,7 @@ export class ModernController {
         continue;
       }
       if (terrain[idx] === TERRAIN_WATER) {
-        firstInvalid ??= 'Su alanlarına imar yapılamaz.';
+        firstInvalid ??= t('ctrl.prev.zoneWater');
         cells.push({ x, y, valid: false });
         continue;
       }
@@ -2981,7 +3011,7 @@ export class ModernController {
       if (occ[idx] >= 0) {
         const b = g.state.buildings.find((it) => it.id === occ[idx]);
         if (b && b.zone === 'none') {
-          firstInvalid ??= 'Kamu binalarının üzerine imar uygulanamaz.';
+          firstInvalid ??= t('ctrl.prev.zonePublic');
           cells.push({ x, y, valid: false });
           continue;
         }
@@ -2989,8 +3019,8 @@ export class ModernController {
       const near = hasZonableRoadNear(g, x, y);
       if (!near.zonable) {
         const r = near.highwayOnly
-          ? 'Otoyol kenarına doğrudan imar yapılamaz; önce cadde bağlayın.'
-          : 'İmar yalnızca caddeye ≤4 karo mesafedeki arsalara uygulanabilir.';
+          ? t('ctrl.prev.zoneHighway')
+          : t('ctrl.prev.zoneTooFar');
         firstInvalid ??= r;
         cells.push({ x, y, valid: false, reason: r });
         continue;
@@ -2999,14 +3029,14 @@ export class ModernController {
       cells.push({ x, y, valid: true });
     }
 
-    const zLabel = zoneType === 'none' ? 'İmarı Temizle' : ZONE_CATALOG[zoneType].shortName;
+    const zLabel = zoneType === 'none' ? t('ctrl.prev.zoneClear') : catText('zone', zoneType, 'shortName');
     return {
       kind: 'zone',
       cells,
       cost: 0,
       zoneType,
-      label: `${zLabel} · ${validCount} karo`,
-      invalidReason: validCount === 0 ? (firstInvalid ?? 'Seçili alanda uygun imar karosu yok.') : undefined,
+      label: t('ctrl.prev.zoneLabel', { zone: zLabel, n: String(validCount) }),
+      invalidReason: validCount === 0 ? (firstInvalid ?? t('ctrl.prev.zoneNone')) : undefined,
     };
   }
 
@@ -3062,11 +3092,12 @@ export class ModernController {
     const g = this.game!;
     const def = BUILDING_CATALOG[defId];
     if (!def) {
-      return { kind: 'building', cells: [], cost: 0, invalidReason: 'Bilinmeyen yapı.' };
+      return { kind: 'building', cells: [], cost: 0, invalidReason: t('ctrl.prev.unknownBuilding') };
     }
     const bx = cursor.x - Math.floor(def.w / 2);
     const by = cursor.y - Math.floor(def.h / 2);
     const check = g.canPlaceBuilding(defId, bx, by);
+    const checkReason = check.ok ? undefined : resultReason(check);
     const cells: ModernPreviewCell[] = [];
 
     for (let dy = 0; dy < def.h; dy++) {
@@ -3074,7 +3105,7 @@ export class ModernController {
         const cx = bx + dx;
         const cy = by + dy;
         if (g.isCellInBounds(cx, cy)) {
-          cells.push({ x: cx, y: cy, valid: check.ok, reason: check.ok ? undefined : check.reason });
+          cells.push({ x: cx, y: cy, valid: check.ok, reason: check.ok ? undefined : checkReason });
         }
       }
     }
@@ -3083,15 +3114,15 @@ export class ModernController {
     if (def.windScaled && g.isCellInBounds(cursor.x, cursor.y)) {
       const windVal = g.state.grid.wind[cursor.y * g.state.grid.w + cursor.x];
       const estMw = Math.round(2 + (windVal / 100) * 14);
-      extra = ` · Rüzgâr ~${estMw} MW`;
+      extra = t('ctrl.prev.wind', { mw: String(estMw) });
     } else if (def.powerProdMW > 0) {
       extra = ` · +${def.powerProdMW} MW`;
     } else if (def.waterProdM3 > 0) {
-      extra = ` · +${def.waterProdM3.toLocaleString('tr-TR')} m³`;
+      extra = ` · +${fmtNum(def.waterProdM3)} m³`;
     } else if (def.sewageCapM3 > 0) {
-      extra = ` · +${def.sewageCapM3.toLocaleString('tr-TR')} m³`;
+      extra = ` · +${fmtNum(def.sewageCapM3)} m³`;
     } else if (def.serviceRadius > 0) {
-      extra = ` · Yarıçap ${def.serviceRadius}`;
+      extra = t('ctrl.prev.radius', { r: String(def.serviceRadius) });
     }
 
     return {
@@ -3100,8 +3131,8 @@ export class ModernController {
       cost: def.cost,
       buildingTypeId: defId,
       serviceRadius: def.serviceRadius > 0 ? def.serviceRadius : undefined,
-      label: `${def.name}${extra}`,
-      invalidReason: check.ok ? undefined : check.reason,
+      label: `${catText('bld', defId)}${extra}`,
+      invalidReason: checkReason,
     };
   }
 
@@ -3111,7 +3142,7 @@ export class ModernController {
   ): { valid: boolean; reason?: string; x: number; y: number } {
     const g = this.game!;
     const snap = g.snapTransitStop(kind, pt.x, pt.y);
-    if (!snap.ok) return { valid: false, reason: snap.reason, x: pt.x, y: pt.y };
+    if (!snap.ok) return { valid: false, reason: resultReason(snap), x: pt.x, y: pt.y };
     return { valid: true, x: snap.x, y: snap.y };
   }
 
@@ -3139,7 +3170,7 @@ export class ModernController {
     const check = this.validateTransitStop(pt, kind);
     if (!check.valid) {
       modernSound.play('error');
-      this.toast(check.reason ?? 'Bu konuma durak yerleştirilemez.', 'err');
+      this.toast(check.reason || t('ctrl.transit.stopInvalid'), 'err');
       return;
     }
     const snapped: GridPt = { x: check.x, y: check.y };
@@ -3152,7 +3183,7 @@ export class ModernController {
     const already = this.transitStops.some((s) => s.x === snapped.x && s.y === snapped.y);
     if (already) {
       modernSound.play('error');
-      this.toast('Bu durak zaten hatta eklendi.', 'warn');
+      this.toast(t('ctrl.transit.stopDuplicate'), 'warn');
       return;
     }
     const last = this.transitStops[this.transitStops.length - 1];
@@ -3160,7 +3191,7 @@ export class ModernController {
       const seg = g.previewTransitRoute(kind, [last, snapped], true);
       if (!seg.ok) {
         modernSound.play('error');
-        this.toast(seg.reason.replace('Durak 1 → Durak 2', `Durak ${this.transitStops.length} → Durak ${this.transitStops.length + 1}`), 'err');
+        this.toast(transitSegmentReason(seg, this.transitStops.length), 'err');
         return;
       }
     }
@@ -3188,10 +3219,10 @@ export class ModernController {
       if (seg.ok) {
         cursorPath = seg.path;
       } else {
-        reason = seg.reason.replace('Durak 1 → Durak 2', `Durak ${stops.length} → Durak ${stops.length + 1}`);
+        reason = transitSegmentReason(seg, stops.length);
       }
     }
-    if (dup) reason = 'Bu durak zaten hatta eklendi.';
+    if (dup) reason = t('ctrl.transit.stopDuplicate');
     const cursorOk = curCheck.valid && !dup && (stops.length === 0 || cursorPath !== null || closesLoop);
 
     // Kapanış bölümü (hat döngüsü: son durak → ilk durak)
@@ -3228,15 +3259,16 @@ export class ModernController {
       trackCells = seen.size;
     }
     const estCost = transitLineCost(kind, stopCount, trackCells);
-    const name = TRANSIT_KIND_NAMES[kind];
+    const name = transitKindName(kind);
+    const n = String(stops.length);
     const hint =
       stops.length === 0
-        ? `${name} · ilk durağı seçin (${TRANSIT_STOP_HINT[kind]})`
+        ? t('ctrl.transit.hintFirst', { line: name, hint: transitStopHint(kind) })
         : closesLoop
-          ? `${name} · ${stops.length} durak — tıkla: hattı kapat ve bitir`
+          ? t('ctrl.transit.hintClose', { line: name, n })
           : stops.length >= 2
-            ? `${name} · ${stops.length} durak (Sağ tık / Enter: Bitir · Esc: İptal)`
-            : `${name} · ${stops.length} durak (en az 2 durak · Esc: İptal)`;
+            ? t('ctrl.transit.hintMore', { line: name, n })
+            : t('ctrl.transit.hintNeed', { line: name, n });
     return {
       kind: kind === 'metro' ? 'pipe' : 'power_line',
       cells:
@@ -3257,7 +3289,7 @@ export class ModernController {
     for (const { x, y } of pts) {
       if (!g.isCellInBounds(x, y)) continue;
       if (!g.isCellUnlocked(x, y)) {
-        firstInvalid ??= 'Kilitli harita karesine mahalle boyanamaz.';
+        firstInvalid ??= t('ctrl.prev.districtLocked');
         cells.push({ x, y, valid: false });
         continue;
       }
@@ -3272,13 +3304,13 @@ export class ModernController {
 
     const dName =
       districtId === 0
-        ? 'Mahalle Silgisi'
-        : (g.state.districts.find((d) => d.id === districtId)?.name ?? 'Mahalle');
+        ? t('ctrl.prev.districtEraser')
+        : (g.state.districts.find((d) => d.id === districtId)?.name ?? t('ctrl.prev.districtFallback'));
     return {
       kind: 'zone',
       cells,
       cost: 0,
-      label: `${dName} · ${this.districtBrushSize}×${this.districtBrushSize} fırça (${validCount} karo)`,
+      label: t('ctrl.prev.districtLabel', { name: dName, size: String(this.districtBrushSize), n: String(validCount) }),
       invalidReason: validCount === 0 && firstInvalid ? firstInvalid : undefined,
     };
   }
@@ -3287,15 +3319,7 @@ export class ModernController {
     const g = this.game!;
     const { w, terrain, occ, road, zone } = g.state.grid;
     const unitCost = TERRAFORM_COST_BY_MODE[mode] ?? 20;
-    const modeLabels: Record<ModernTerraformMode, string> = {
-      raise: 'Arazi Yükselt',
-      lower: 'Arazi Alçalt',
-      level: 'Arazi Düzle',
-      slope: 'Eğim Ver',
-      smooth: 'Yumuşat',
-      trees: 'Ağaç Dik',
-      clear_trees: 'Ağaç Kes',
-    };
+    const modeLabel = t(`ctrl.prev.tf.${mode}`);
 
     const cells: ModernPreviewCell[] = [];
     let validCount = 0;
@@ -3304,13 +3328,13 @@ export class ModernController {
     for (const { x, y } of pts) {
       if (!g.isCellInBounds(x, y)) continue;
       if (!g.isCellUnlocked(x, y)) {
-        firstInvalid ??= 'Kilitli harita karesinde arazi düzenlenemez.';
+        firstInvalid ??= t('ctrl.prev.tf.locked');
         cells.push({ x, y, valid: false });
         continue;
       }
       const idx = y * w + x;
       if (occ[idx] >= 0 || road[idx] > 0) {
-        firstInvalid ??= 'Bina veya yol bulunan karolarda arazi düzenlenemez.';
+        firstInvalid ??= t('ctrl.prev.tf.occupied');
         cells.push({ x, y, valid: false });
         continue;
       }
@@ -3341,22 +3365,30 @@ export class ModernController {
         targetHeight: this.terraformStroke?.target,
         dryRun: true,
       });
-      const strengthLabel = this.terraformStrength === 1 ? 'Hafif' : this.terraformStrength === 2 ? 'Orta' : 'Güçlü';
+      const strengthLabel = t(`ctrl.prev.tf.strength.${this.terraformStrength}`);
       const hNow = g.getSurfaceHeight(center.x, center.y);
-      const strokeTxt = this.terraformStroke ? ` · Bu darbe ₵${this.terraformStrokeCost.toLocaleString('tr-TR')}` : '';
+      const strokeTxt = this.terraformStroke ? t('ctrl.prev.tf.stroke', { cost: this.terraformStrokeCost }) : '';
       const targetTxt = mode === 'level' && this.terraformStroke ? ` → ${this.terraformStroke.target}` : '';
       return {
         kind: mode === 'lower' ? 'bulldoze' : 'zone',
         cells,
         cost: est.ok ? est.cost : 0,
-        label: `${modeLabels[mode]} · ${this.terraformBrushSize}× · ${strengthLabel} · Yükseklik ${hNow}${targetTxt} · ~₵${(est.ok ? est.cost : 0).toLocaleString('tr-TR')}/adım${strokeTxt}`,
-        invalidReason: validCount === 0 ? (firstInvalid ?? 'Uygulanabilecek uygun karo yok.') : est.ok ? undefined : est.reason,
+        label: t('ctrl.prev.tf.brushLabel', {
+          mode: modeLabel,
+          size: String(this.terraformBrushSize),
+          strength: strengthLabel,
+          h: String(hNow),
+          target: targetTxt,
+          cost: est.ok ? est.cost : 0,
+          stroke: strokeTxt,
+        }),
+        invalidReason: validCount === 0 ? (firstInvalid ?? t('ctrl.prev.tf.noTiles')) : est.ok ? undefined : resultReason(est),
       };
     }
 
     const cost = g.state.options.unlimitedMoney ? 0 : validCount * unitCost;
     if (!g.state.options.unlimitedMoney && cost > g.state.money) {
-      firstInvalid = `Arazi düzenlemesi için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      firstInvalid = t('ctrl.prev.tf.noMoney', { cost });
       for (const c of cells) c.valid = false;
     }
 
@@ -3364,8 +3396,8 @@ export class ModernController {
       kind: mode === 'lower' || mode === 'clear_trees' ? 'bulldoze' : 'zone',
       cells,
       cost,
-      label: `${modeLabels[mode]} · ${this.terraformBrushSize}×${this.terraformBrushSize} (${validCount} karo)`,
-      invalidReason: validCount === 0 ? (firstInvalid ?? 'Uygulanabilecek uygun karo yok.') : firstInvalid,
+      label: t('ctrl.prev.tf.label', { mode: modeLabel, size: String(this.terraformBrushSize), n: String(validCount) }),
+      invalidReason: validCount === 0 ? (firstInvalid ?? t('ctrl.prev.tf.noTiles')) : firstInvalid,
     };
   }
 
@@ -3413,8 +3445,8 @@ export class ModernController {
       kind: 'zone',
       cells,
       cost: est.ok ? est.cost : 0,
-      label: `Eğim Ver · ${h0} → ${h1} · ${size}× şerit · ₵${(est.ok ? est.cost : 0).toLocaleString('tr-TR')}`,
-      invalidReason: est.ok || (a.x === b.x && a.y === b.y) ? undefined : est.reason,
+      label: t('ctrl.prev.tf.slopeLabel', { h0: String(h0), h1: String(h1), size: String(size), cost: est.ok ? est.cost : 0 }),
+      invalidReason: est.ok || (a.x === b.x && a.y === b.y) ? undefined : resultReason(est),
     };
   }
 
@@ -3428,13 +3460,13 @@ export class ModernController {
     for (const { x, y } of pts) {
       if (!g.isCellInBounds(x, y)) continue;
       if (!g.isCellUnlocked(x, y)) {
-        firstInvalid ??= 'Kilitli harita karesine elektrik hattı çekilemez.';
+        firstInvalid ??= t('ctrl.prev.power.locked');
         cells.push({ x, y, valid: false });
         continue;
       }
       const idx = y * w + x;
       if (occ[idx] >= 0 || zone[idx] > 0) {
-        firstInvalid ??= 'Bina veya imarlı alan üzerine elektrik hattı yerleştirilemez.';
+        firstInvalid ??= t('ctrl.prev.power.occupied');
         cells.push({ x, y, valid: false });
         continue;
       }
@@ -3447,7 +3479,7 @@ export class ModernController {
     for (const { x, y } of pts) if (g.isCellInBounds(x, y)) pathIdxs.push(y * w + x);
     const waterSpan = longestWaterSpan(g.state.grid, pathIdxs);
     if (waterSpan > POWER_MAX_WATER_SPAN) {
-      firstInvalid = `Su üzerindeki tel açıklığı çok uzun (${waterSpan} karo, en fazla ${POWER_MAX_WATER_SPAN}) — direkler suya dikilemez.`;
+      firstInvalid = t('ctrl.prev.power.waterSpan', { span: String(waterSpan), max: String(POWER_MAX_WATER_SPAN) });
       for (const c of cells) c.valid = false;
     }
 
@@ -3475,7 +3507,7 @@ export class ModernController {
         ? 0
         : Math.max(POWER_WIRE_SPAN_COST, pylonCount * POWER_LINE_COST_PER_CELL + wireOnly * POWER_WIRE_SPAN_COST);
     if (!g.state.options.unlimitedMoney && cost > g.state.money) {
-      firstInvalid = `Elektrik hattı için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      firstInvalid = t('ctrl.prev.power.noMoney', { cost });
       for (const c of cells) c.valid = false;
     }
 
@@ -3485,9 +3517,13 @@ export class ModernController {
       cost,
       label:
         waterSpan > 0 && waterSpan <= POWER_MAX_WATER_SPAN
-          ? `Elektrik Hattı · ${pylonCount} direk · ${validIndices.length} karo · ${waterSpan} karo su açıklığı`
-          : `Elektrik Hattı · ${pylonCount} direk · ${validIndices.length} karo`,
-      invalidReason: validIndices.length === 0 ? (firstInvalid ?? 'Hat eklenecek yeni karo yok.') : firstInvalid,
+          ? t('ctrl.prev.power.labelWater', {
+              p: String(pylonCount),
+              n: String(validIndices.length),
+              span: String(waterSpan),
+            })
+          : t('ctrl.prev.power.label', { p: String(pylonCount), n: String(validIndices.length) }),
+      invalidReason: validIndices.length === 0 ? (firstInvalid ?? t('ctrl.prev.power.none')) : firstInvalid,
     };
   }
 
@@ -3501,7 +3537,7 @@ export class ModernController {
     for (const { x, y } of pts) {
       if (!g.isCellInBounds(x, y)) continue;
       if (!g.isCellUnlocked(x, y)) {
-        firstInvalid ??= 'Kilitli harita karesine yeraltı borusu döşenemez.';
+        firstInvalid ??= t('ctrl.prev.pipe.locked');
         cells.push({ x, y, valid: false });
         continue;
       }
@@ -3512,7 +3548,7 @@ export class ModernController {
 
     const cost = validCount * PIPE_COST_PER_CELL;
     if (!g.state.options.unlimitedMoney && cost > g.state.money) {
-      firstInvalid = `Boru hattı için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      firstInvalid = t('ctrl.prev.pipe.noMoney', { cost });
       for (const c of cells) c.valid = false;
     }
 
@@ -3520,8 +3556,8 @@ export class ModernController {
       kind: 'pipe',
       cells,
       cost,
-      label: `Yeraltı Su + Kanalizasyon Borusu · ${validCount} yeni karo`,
-      invalidReason: validCount === 0 ? (firstInvalid ?? 'Boru döşenecek yeni karo yok.') : firstInvalid,
+      label: t('ctrl.prev.pipe.label', { n: String(validCount) }),
+      invalidReason: validCount === 0 ? (firstInvalid ?? t('ctrl.prev.pipe.none')) : firstInvalid,
     };
   }
 
@@ -3547,8 +3583,8 @@ export class ModernController {
       kind: 'bulldoze',
       cells,
       cost: hits * BULLDOZE_COST_PER_ITEM,
-      label: `Yıkım · ${hits} öge`,
-      invalidReason: hits === 0 ? 'Yıkılacak yapı, yol veya hat yok.' : undefined,
+      label: t('ctrl.prev.bulldozeLabel', { n: String(hits) }),
+      invalidReason: hits === 0 ? t('ctrl.prev.bulldozeNone') : undefined,
     };
   }
 
@@ -3559,7 +3595,7 @@ export class ModernController {
     const ty = Math.floor(pt.y / tileSize);
 
     if (tx < 0 || ty < 0 || tx >= tileCols || ty >= tileRows) {
-      return { kind: 'tile_buy', cells: [], cost: 0, invalidReason: 'Harita sınırı dışında.' };
+      return { kind: 'tile_buy', cells: [], cost: 0, invalidReason: t('ctrl.prev.tile.outside') };
     }
 
     const tidx = ty * tileCols + tx;
@@ -3576,11 +3612,11 @@ export class ModernController {
       g.state.options.unlockAll || g.state.options.unlockAllTiles || g.state.tilePurchaseCredits > 0;
 
     let reason: string | undefined;
-    if (alreadyOpen) reason = 'Bu harita karesi zaten açık.';
-    else if (!adj) reason = 'Yeni kare yalnızca mevcut açık bir kareye bitişik olabilir.';
-    else if (!hasCredit) reason = 'Yeni kare açmak için bir sonraki kilometre taşına ulaşmalısınız.';
+    if (alreadyOpen) reason = t('ctrl.prev.tile.alreadyOpen');
+    else if (!adj) reason = t('ctrl.prev.tile.notAdjacent');
+    else if (!hasCredit) reason = t('ctrl.prev.tile.needMilestone');
     else if (!g.state.options.unlimitedMoney && g.state.money < cost) {
-      reason = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      reason = t('ctrl.prev.noMoney', { cost });
     }
 
     const valid = !reason;
@@ -3599,7 +3635,7 @@ export class ModernController {
       kind: 'tile_buy',
       cells,
       cost: alreadyOpen ? 0 : cost,
-      label: `Harita Karesi (${tx + 1},${ty + 1})`,
+      label: t('ctrl.prev.tile.label', { x: String(tx + 1), y: String(ty + 1) }),
       invalidReason: reason,
     };
   }

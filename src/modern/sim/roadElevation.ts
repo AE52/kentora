@@ -13,6 +13,7 @@
 // Bağlantı kuralı: komşu iki yol karosu (adımın ekseninde kullanılan katmanları) en fazla 1 kademe
 // kot farkındaysa bağlanır (rampa); +2 viyadük zemin yolunun yanından geçerken bağlanmaz.
 
+import { msg, translate, type TMsg } from '../i18n/i18n';
 import { ROAD_CATALOG } from './catalog';
 import {
   ROAD_CODE_TO_TYPE,
@@ -295,6 +296,8 @@ export interface RoadPlanOptions {
 export interface RoadPlan {
   ok: boolean;
   reason?: string;
+  /** `reason` metninin çevrilebilir mesajı. */
+  reasonMsg?: TMsg;
   cells: RoadPlanCell[];
   cost: number;
   newCount: number;
@@ -345,9 +348,10 @@ export function planRoadElevation(
   };
   if (n === 0) return plan;
 
-  const fail = (reason: string): RoadPlan => {
+  const fail = (key: string): RoadPlan => {
     plan.ok = false;
-    plan.reason = reason;
+    plan.reason = translate('tr', key);
+    plan.reasonMsg = msg(key);
     return plan;
   };
 
@@ -420,7 +424,7 @@ export function planRoadElevation(
       if (lift > ROAD_CUT_FILL_TOLERANCE) {
         const need = Math.ceil((lift - ROAD_CUT_FILL_TOLERANCE) / ROAD_LEVEL_HEIGHT_UNITS);
         if (need > ROAD_LEVEL_MAX) {
-          return fail('Eğim çok dik ve vadi çok derin — köprü ayağı sınırı (+4) aşılıyor; güzergâhı değiştirin.');
+          return fail('sim.err.road.pierLimit');
         }
         if (need > lb[i]) {
           lb[i] = need;
@@ -477,7 +481,7 @@ export function planRoadElevation(
     const hasX = !!rx && rx[idx] > 0;
     const e = roadElevLevel(roadElev[idx]);
     if (hasX) {
-      if (opts.strict) return fail('Bu karoda zaten katlı bir kesişim var; üçüncü bir yol geçirilemez.');
+      if (opts.strict) return fail('sim.err.road.thirdLayer');
       crossMode[i] = 3;
       continue;
     }
@@ -503,7 +507,7 @@ export function planRoadElevation(
     const cleanCross = straight[i] === 1 && !roadAt(alongA) && !roadAt(alongB) && (roadAt(perpA) || roadAt(perpB));
     if (!cleanCross) {
       if (opts.strict && e !== want) {
-        return fail('Farklı kottaki yollar yalnızca düz ve dik açıyla kesişebilir — güzergâhı düzeltin.');
+        return fail('sim.err.road.crossAngle');
       }
       if (opts.strict) {
         lb[i] = Math.max(lb[i], e);
@@ -543,12 +547,12 @@ export function planRoadElevation(
         levels[i] = Math.max(ROAD_LEVEL_MIN, Math.min(ROAD_LEVEL_MAX, Lo[i] > Up[i] ? Lo[i] : T));
         continue;
       }
-      if (slopeLifted) return fail('Eğim çok dik — yükseltilmiş yol kullanın (PageUp) veya güzergâhı uzatın.');
+      if (slopeLifted) return fail('sim.err.road.tooSteep');
       if (crossingConstrained) {
-        return fail('Alt/üst geçit için rampa mesafesi yetersiz — yolu uzatın veya kotu değiştirin (PageUp/PageDown).');
+        return fail('sim.err.road.rampTooShort');
       }
-      if (isWater(i)) return fail('Su üzerinde zemin yolu yapılamaz — köprü kotu gerekli (PageUp).');
-      return fail('Kot farkı tek karoda aşılamaz — rampa için yolu uzatın.');
+      if (isWater(i)) return fail('sim.err.road.groundOnWater');
+      return fail('sim.err.road.levelJump');
     }
     levels[i] = Math.max(Lo[i], Math.min(Up[i], T));
   }
@@ -558,7 +562,7 @@ export function planRoadElevation(
     for (let i = 0; i + 1 < n; i++) {
       if (stepAxis(cells[i].x, cells[i].y, cells[i + 1].x, cells[i + 1].y) < 0) continue;
       if (!roadLevelsLinked(levels[i], hh[i], levels[i + 1], hh[i + 1])) {
-        return fail('Eğim çok dik — yükseltilmiş yol kullanın (PageUp) veya güzergâhı uzatın.');
+        return fail('sim.err.road.tooSteep');
       }
     }
   }
@@ -567,7 +571,7 @@ export function planRoadElevation(
   for (let i = 0; i < n; i++) {
     if (levels[i] !== 0 || !isWater(i)) continue;
     const nearTunnel = (i > 0 && levels[i - 1] < 0) || (i + 1 < n && levels[i + 1] < 0);
-    if (nearTunnel && opts.strict) return fail('Tünel ağzı su üzerinde olamaz — tüneli kıyıdan başlatın.');
+    if (nearTunnel && opts.strict) return fail('sim.err.road.tunnelPortalWater');
   }
 
   plan.minLevel = ROAD_LEVEL_MAX;

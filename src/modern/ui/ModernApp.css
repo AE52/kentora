@@ -963,6 +963,23 @@ button.mod-icon-btn.active {
   color: var(--mod-text);
 }
 
+/* Dil seçici (TR / EN) — kurulum ekranı başlığı ve ayarlar açılır penceresi */
+.mod-lang-seg {
+  flex-shrink: 0;
+}
+
+.mod-time-pop .mod-lang-seg {
+  align-self: flex-start;
+}
+
+.mod-lang-seg button {
+  min-width: 30px;
+}
+
+.mod-lang-label {
+  margin: 4px 0 0;
+}
+
 /* Aktif Afet Uyarı Rozeti (Üst-orta yığın içinde, haritayı kapatmaz) */
 .mod-disaster-banner {
   position: relative;

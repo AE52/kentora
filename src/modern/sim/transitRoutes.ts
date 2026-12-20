@@ -6,6 +6,8 @@
 // - Tren: duraklar Şehir Tren Garı'na oturur, garlar arasına boş araziden demiryolu döşenir.
 // - Vapur: duraklar Vapur İskelesi'nin önündeki suya oturur, güzergâh su üzerinden bulunur.
 
+import { catRef } from '../i18n/catalogText';
+import { msg, ref, translate, type TMsg, type TParams } from '../i18n/i18n';
 import {
   roadCodeOnLayer,
   roadDirOnLayer,
@@ -32,7 +34,7 @@ export interface TransitCell {
 
 export type TransitStopCheck =
   | { ok: true; x: number; y: number; stationId?: number }
-  | { ok: false; reason: string };
+  | { ok: false; reason: string; reasonMsg?: TMsg };
 
 export type TransitRouteResult =
   | {
@@ -46,7 +48,12 @@ export type TransitRouteResult =
       /** Yeni döşenecek ray karosu (tren: demiryolu, tramvay: yol üstü ray). */
       newTrackCells: number;
     }
-  | { ok: false; reason: string; segment: number };
+  | { ok: false; reason: string; reasonMsg?: TMsg; segment: number };
+
+/** Başarısız durak/güzergâh sonucu: Türkçe gerekçe + çevrilebilir mesaj. */
+function failMsg(key: string, params?: TParams): { ok: false; reason: string; reasonMsg: TMsg } {
+  return { ok: false, reason: translate('tr', key, params), reasonMsg: msg(key, params) };
+}
 
 export const TRANSIT_KIND_NAMES_TR: Record<ModernTransitKind, string> = {
   bus: 'Otobüs Hattı',
@@ -207,12 +214,12 @@ export function snapTransitStop(
   const gx = Math.round(x);
   const gy = Math.round(y);
   if (!inBounds(grid, gx, gy)) {
-    return { ok: false, reason: 'Durak harita sınırları dışında kalıyor.' };
+    return failMsg('sim.err.stop.outOfBounds');
   }
   if (!isTransitCellUnlocked(grid, gx, gy)) {
-    return { ok: false, reason: 'Kilitli harita karesine toplu taşıma durağı konamaz.' };
+    return failMsg('sim.err.stop.locked');
   }
-  const label = TRANSIT_KIND_NAMES_TR[kind];
+  const label = ref(`sim.transit.stopKind.${kind}`);
 
   if (kind === 'bus' || kind === 'tram') {
     const order: ReadonlyArray<[number, number]> = [
@@ -253,24 +260,21 @@ export function snapTransitStop(
       if (stopRoadOk(kind, grid, idx)) return { ok: true, x: cx, y: cy };
     }
     if (sawHighway) {
-      return { ok: false, reason: `${label} durağı otoyola konamaz; şehir içi bir yol seçin.` };
+      return failMsg('sim.err.stop.onHighway', { kind: label });
     }
     if (sawCrossing) {
-      return { ok: false, reason: `${label} durağı üst/alt geçit kesişimine konamaz; geçidin bir karo ötesini seçin.` };
+      return failMsg('sim.err.stop.onCrossing', { kind: label });
     }
     if (sawElevated) {
-      return { ok: false, reason: `${label} durağı viyadük veya tünel üzerine konamaz.` };
+      return failMsg('sim.err.stop.onElevated', { kind: label });
     }
-    return {
-      ok: false,
-      reason: `${label} durağı bir yolun üzerine konmalıdır — yol karosuna tıklayın.`,
-    };
+    return failMsg('sim.err.stop.needRoad', { kind: label });
   }
 
   if (kind === 'metro') {
     const idx = gy * grid.w + gx;
     if (grid.terrain[idx] === TERRAIN_WATER) {
-      return { ok: false, reason: 'Metro istasyon girişi su üzerine kurulamaz.' };
+      return failMsg('sim.err.stop.metroOnWater');
     }
     const b = buildingAt(state, idx);
     if (b && b.defId !== 'metro_entrance' && b.defId !== 'power_pylon') {
@@ -284,13 +288,10 @@ export function snapTransitStop(
           return { ok: true, x: cx, y: cy };
         }
       }
-      return {
-        ok: false,
-        reason: 'Metro girişi bina üzerine konamaz; yol, kaldırım ya da boş arsa seçin.',
-      };
+      return failMsg('sim.err.stop.metroOnBuilding');
     }
     if (grid.road[idx] === CODE_HIGHWAY || grid.road[idx] === CODE_RAMP) {
-      return { ok: false, reason: 'Metro girişi otoyol üzerine konamaz.' };
+      return failMsg('sim.err.stop.metroOnHighway');
     }
     return { ok: true, x: gx, y: gy, stationId: b?.defId === 'metro_entrance' ? b.id : undefined };
   }
@@ -299,12 +300,9 @@ export function snapTransitStop(
     const st = findStationNear(state, 'train_station', gx, gy);
     if (!st) {
       if (!hasBuildingOfType(state, 'train_station')) {
-        return {
-          ok: false,
-          reason: 'Tren hattı için önce bir Şehir Tren Garı kurun; tren durakları garlara konur.',
-        };
+        return failMsg('sim.err.stop.trainNoStation', { station: catRef('bld', 'train_station') });
       }
-      return { ok: false, reason: 'Tren durağı bir Şehir Tren Garı üzerine konmalıdır — gara tıklayın.' };
+      return failMsg('sim.err.stop.trainNeedStation', { station: catRef('bld', 'train_station') });
     }
     const p = stationPlatformCell(st);
     return { ok: true, x: p.x, y: p.y, stationId: st.id };
@@ -317,9 +315,9 @@ export function snapTransitStop(
     (grid.terrain[gy * grid.w + gx] === TERRAIN_WATER ? findStationNear(state, 'ferry_terminal', gx, gy, 2) : null);
   if (!term) {
     if (!hasBuildingOfType(state, 'ferry_terminal')) {
-      return { ok: false, reason: 'Vapur hattı için önce kıyıya bir Vapur İskelesi kurun.' };
+      return failMsg('sim.err.stop.ferryNoPier', { pier: catRef('bld', 'ferry_terminal') });
     }
-    return { ok: false, reason: 'Vapur durağı bir Vapur İskelesi üzerine konmalıdır — iskeleye tıklayın.' };
+    return failMsg('sim.err.stop.ferryNeedPier', { pier: catRef('bld', 'ferry_terminal') });
   }
   // İskele ayak izinin çevresindeki tıklamaya en yakın su karosu
   let best: TransitCell | null = null;
@@ -339,7 +337,7 @@ export function snapTransitStop(
     }
   }
   if (!best) {
-    return { ok: false, reason: 'Bu Vapur İskelesi suya bakmıyor; vapur yanaşamaz.' };
+    return failMsg('sim.err.stop.ferryNoWater', { pier: catRef('bld', 'ferry_terminal') });
   }
   return { ok: true, x: best.x, y: best.y, stationId: term.id };
 }
@@ -695,21 +693,23 @@ export function isRailTrackCell(state: ModernCityState, x: number, y: number): b
   return false;
 }
 
-function segmentFailReason(kind: ModernTransitKind, segFrom: number, segTo: number): string {
-  const a = segFrom + 1;
-  const b = segTo + 1;
+/** Güzergâh bölümü bulunamadığında gösterilecek çevrilebilir mesaj ("Durak 1 → Durak 2: …"). */
+export function segmentFailMsg(kind: ModernTransitKind, segFrom: number, segTo: number): TMsg {
+  const params = { a: String(segFrom + 1), b: String(segTo + 1) };
   switch (kind) {
     case 'bus':
-      return `Durak ${a} → Durak ${b}: otobüsün izleyebileceği bir yol bağlantısı yok (tek yön kurallarını da kontrol edin).`;
     case 'tram':
-      return `Durak ${a} → Durak ${b}: tramvay rayı döşenebilecek bir yol bağlantısı yok (tramvay otoyola giremez).`;
     case 'train':
-      return `Durak ${a} → Durak ${b}: garlar arasında demiryolu döşenecek boş güzergâh bulunamadı (bina, su ve otoyollar engel olur).`;
     case 'ferry':
-      return `Durak ${a} → Durak ${b}: iskeleler arasında su yolu bağlantısı yok.`;
+      return msg(`sim.err.route.${kind}`, params);
     default:
-      return `Durak ${a} → Durak ${b}: güzergâh bulunamadı.`;
+      return msg('sim.err.route.generic', params);
   }
+}
+
+function segmentFailReason(kind: ModernTransitKind, segFrom: number, segTo: number): string {
+  const m = segmentFailMsg(kind, segFrom, segTo);
+  return translate('tr', m.k, m.p);
 }
 
 /**
@@ -723,7 +723,7 @@ export function computeTransitRoute(
   opts: { excludeLineId?: number; openEnded?: boolean } = {},
 ): TransitRouteResult {
   if (stops.length < 2) {
-    return { ok: false, reason: 'Toplu taşıma hattı için en az 2 durak gereklidir.', segment: -1 };
+    return { ...failMsg('sim.err.transit.minStops'), segment: -1 };
   }
   const { grid } = state;
   const sc = makeScratch(grid.w * grid.h);
@@ -741,7 +741,12 @@ export function computeTransitRoute(
     else if (kind === 'ferry') seg = waterSegment(state, sc, a, b);
     else seg = tunnelSegment(a, b);
     if (!seg || seg.length === 0) {
-      return { ok: false, reason: segmentFailReason(kind, i, (i + 1) % n), segment: i };
+      return {
+        ok: false,
+        reason: segmentFailReason(kind, i, (i + 1) % n),
+        reasonMsg: segmentFailMsg(kind, i, (i + 1) % n),
+        segment: i,
+      };
     }
     if (i === 0) {
       stopPathIdx.push(0);
@@ -845,8 +850,10 @@ export function refreshTransitRoutes(state: ModernCityState): boolean {
           changed = true;
         }
         line.broken = undefined;
+        line.brokenMsg = undefined;
       } else {
         line.broken = res.reason;
+        line.brokenMsg = res.reasonMsg;
       }
     } else if (line.kind === 'train' || line.kind === 'ferry') {
       const defId = line.kind === 'train' ? 'train_station' : 'ferry_terminal';
@@ -867,10 +874,15 @@ export function refreshTransitRoutes(state: ModernCityState): boolean {
           changed = true;
         }
       }
-      line.broken =
+      const brokenMsg =
         missing >= 0
-          ? `Durak ${missing + 1}: ${line.kind === 'train' ? 'Şehir Tren Garı' : 'Vapur İskelesi'} yıkılmış — hat çalışamıyor.`
+          ? msg('sim.err.transit.stationGone', {
+              n: String(missing + 1),
+              station: catRef('bld', line.kind === 'train' ? 'train_station' : 'ferry_terminal'),
+            })
           : undefined;
+      line.broken = brokenMsg ? translate('tr', brokenMsg.k, brokenMsg.p) : undefined;
+      line.brokenMsg = brokenMsg;
     } else if (!line.path) {
       const res = computeTransitRoute(state, line.kind, line.stops);
       if (res.ok) {

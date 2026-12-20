@@ -62,6 +62,8 @@ import {
   type TransitRouteGeom,
 } from './modernTransit';
 import type { IModernRenderer, ModernFollowedVehicle, ModernPreviewState } from './modernRenderTypes';
+import { fmtNum, onLangChange, t } from '../i18n/i18n';
+import { transitLineName as transitLineDisplayName, tripPlaceText } from '../i18n/simText';
 import {
   HEIGHT_PX_PER_UNIT,
   buildTerrainChunkGeometry,
@@ -318,6 +320,8 @@ interface VehicleAgent {
   roleLabel: string;
   originLabel: string;
   destLabel: string;
+  /** Kalkış/varış etiketleri üretilmiş (meta) güzergâhtan mı geliyor (dil değişince yeniden üretilir). */
+  metaRoute?: boolean;
   /** Gerçek A* yol bulucu rotası (boşsa güvenli yol kenarı yedek dolaşımı). */
   path: SmartPathNode[] | null;
   /** `path` içindeki aktif segment başlangıç indeksi (`path[pathIdx] -> path[pathIdx + 1]`). */
@@ -854,30 +858,35 @@ const CITIZEN_LAST_NAMES: readonly string[] = [
   'Polat', 'Acar', 'Erdoğan', 'Tekin',
 ];
 
+// Güzergâh uçları sözlük kimlikleridir (`ctrl.follow.place.<id>`); etkin dilde `placeLabel()` ile yazılır.
 const CAR_ROUTES: ReadonlyArray<readonly [string, string]> = [
-  ['Ev', 'Ofis'],
-  ['Konut', 'Alışveriş'],
-  ['Ofis', 'Ev'],
-  ['Mahalle', 'Kent Parkı'],
-  ['Ev', 'Üniversite'],
-  ['Konut', 'Sanayi'],
-  ['Sahil', 'Merkez'],
-  ['Ev', 'Klinik'],
+  ['home', 'office'],
+  ['housing', 'shopping'],
+  ['office', 'home'],
+  ['neighborhood', 'cityPark'],
+  ['home', 'university'],
+  ['housing', 'industry'],
+  ['waterfront', 'downtown'],
+  ['home', 'clinic'],
 ];
 
 const TRUCK_ROUTES: ReadonlyArray<readonly [string, string]> = [
-  ['Sanayi', 'Ticaret'],
-  ['Lojistik Merkezi', 'Çarşı'],
-  ['Otoyol Girişi', 'Sanayi'],
-  ['Fabrika', 'Liman'],
+  ['industry', 'commerce'],
+  ['logistics', 'bazaar'],
+  ['highwayEntrance', 'industry'],
+  ['factory', 'port'],
 ];
 
 const BUS_ROUTES: ReadonlyArray<readonly [string, string]> = [
-  ['Merkez Durak', 'Ticaret Meydanı'],
-  ['Sahil Durağı', 'İş Merkezi'],
-  ['Konut Bölgesi', 'Üniversite'],
-  ['Kuzey Terminali', 'Kent Parkı'],
+  ['centralStop', 'marketSquare'],
+  ['waterfrontStop', 'businessCenter'],
+  ['residentialArea', 'university'],
+  ['northTerminal', 'cityPark'],
 ];
+
+function placeLabel(id: string): string {
+  return t(`ctrl.follow.place.${id}`);
+}
 
 function buildVehicleMeta(
   id: number,
@@ -894,57 +903,74 @@ function buildVehicleMeta(
     const lineNo = 1 + (h1 % 6);
     const passengers = 14 + (h2 % 28);
     const [o, d] = BUS_ROUTES[h1 % BUS_ROUTES.length];
-    const lineLabel = transitLineName ? transitLineName : `Hat ${lineNo} Belediye Otobüsü`;
+    const lineLabel = transitLineName ? transitLineName : t('ctrl.follow.busDefault', { n: String(lineNo) });
     return {
       citizenName,
-      roleLabel: `${lineLabel} · ${passengers} yolcu`,
-      originLabel: o,
-      destLabel: d,
+      roleLabel: t('ctrl.follow.passengers', { line: lineLabel, n: String(passengers) }),
+      originLabel: placeLabel(o),
+      destLabel: placeLabel(d),
     };
   }
   if (kind === 'tram') {
     const lineNo = 1 + (h1 % 3);
     const passengers = 24 + (h2 % 40);
-    const lineLabel = transitLineName ? transitLineName : `T${lineNo} Kent Tramvayı`;
+    const lineLabel = transitLineName ? transitLineName : t('ctrl.follow.tramDefault', { n: String(lineNo) });
     return {
       citizenName,
-      roleLabel: `${lineLabel} · ${passengers} yolcu`,
-      originLabel: 'Meydan İstasyonu',
-      destLabel: 'Sahil İstasyonu',
+      roleLabel: t('ctrl.follow.passengers', { line: lineLabel, n: String(passengers) }),
+      originLabel: placeLabel('squareStation'),
+      destLabel: placeLabel('waterfrontStation'),
     };
   }
   if (kind === 'truck') {
     const [o, d] = TRUCK_ROUTES[h1 % TRUCK_ROUTES.length];
     return {
       citizenName,
-      roleLabel: 'Yük Kamyonu',
-      originLabel: o,
-      destLabel: d,
+      roleLabel: t('ctrl.follow.role.truck'),
+      originLabel: placeLabel(o),
+      destLabel: placeLabel(d),
     };
   }
   if (kind === 'firetruck') {
     return {
       citizenName,
-      roleLabel: 'İtfaiye Aracı',
-      originLabel: 'İtfaiye İstasyonu',
-      destLabel: 'Devriye',
+      roleLabel: t('ctrl.follow.role.firetruck'),
+      originLabel: placeLabel('fireStation'),
+      destLabel: placeLabel('patrol'),
     };
   }
   if (kind === 'ambulance') {
     return {
       citizenName,
-      roleLabel: 'Acil Ambulans',
-      originLabel: 'Şehir Hastanesi',
-      destLabel: 'Acil Çağrı',
+      roleLabel: t('ctrl.follow.role.ambulance'),
+      originLabel: placeLabel('cityHospital'),
+      destLabel: placeLabel('emergencyCall'),
     };
   }
   const [o, d] = CAR_ROUTES[h1 % CAR_ROUTES.length];
   return {
     citizenName,
-    roleLabel: 'Sürücü',
-    originLabel: o,
-    destLabel: d,
+    roleLabel: t('ctrl.follow.role.car'),
+    originLabel: placeLabel(o),
+    destLabel: placeLabel(d),
   };
+}
+
+/** Toplu taşıma aracının hat etiketi: otomatik Türkçe hat adları etkin dile çevrilir, özel adlar korunur. */
+function transitAgentLineLabel(
+  lineName: string,
+  lineId: number,
+  kind: 'bus' | 'tram' | 'metro' | 'train' | 'ferry',
+): string {
+  return lineName ? transitLineDisplayName({ name: lineName, kind }) : t('ctrl.follow.lineFallback', { id: String(lineId) });
+}
+
+/** "Hat adı · Durak n" etiketi (etkin dilde). */
+function transitStopLabel(
+  tv: { lineName: string; lineId: number; kind: 'bus' | 'tram' | 'metro' | 'train' | 'ferry' },
+  stopIdx: number,
+): string {
+  return t('ctrl.follow.lineStop', { line: transitAgentLineLabel(tv.lineName, tv.lineId, tv.kind), n: String(stopIdx + 1) });
 }
 
 function normalizeWeatherCondition(raw: string | null | undefined): WeatherCondition | null {
@@ -1767,6 +1793,7 @@ export class ModernRenderer implements IModernRenderer {
   private readonly app: Application;
   private game: ModernGame;
   private mounted = false;
+  private langUnsub: (() => void) | null = null;
 
   // Sahne hiyerarşisi
   private readonly root = new Container();
@@ -2079,6 +2106,14 @@ export class ModernRenderer implements IModernRenderer {
     }
     this.camera.mount();
     this.updateCameraBounds();
+    // Dil değişince Pixi metinlerini (harita karesi rozetleri, önizleme etiketi) yeniden üret
+    this.langUnsub?.();
+    this.langUnsub = onLangChange(() => {
+      this.dirtyTileLabels = true;
+      this.dirtyTileBorders = true;
+      this.lastTileBorderSig = '';
+      this.dirtyPreview = true;
+    });
 
     const anchor = this.game.state.externals.starterAnchor;
     const gx = anchor ? anchor.x : Math.floor(this.game.state.grid.w * 0.5);
@@ -2101,6 +2136,8 @@ export class ModernRenderer implements IModernRenderer {
   unmount(): void {
     if (!this.mounted) return;
     this.mounted = false;
+    this.langUnsub?.();
+    this.langUnsub = null;
     this.followedVehicleId = null;
     this.camera.unmount();
     this.root.position.set(0, 0);
@@ -6139,7 +6176,7 @@ export class ModernRenderer implements IModernRenderer {
       const geom = buildRouteGeom(line, state.grid, spec.lane);
       if (!geom) continue;
       const vehCount = clamp(line.vehicleCount || 1, 1, 16);
-      const lineName = line.name?.trim() || `Hat ${line.id}`;
+      const lineName = line.name?.trim() || '';
       const color = parseLineColor(line.color, line.kind);
       const needsSprite = line.kind === 'bus' || line.kind === 'tram' || line.kind === 'train';
       for (let vi = 0; vi < vehCount; vi++) {
@@ -6159,7 +6196,7 @@ export class ModernRenderer implements IModernRenderer {
         }
         const id = this.nextVehicleId++;
         const vKind: VehicleKind = line.kind === 'bus' ? 'bus' : 'tram';
-        const meta = buildVehicleMeta(id, vKind, lineName);
+        const meta = buildVehicleMeta(id, vKind, transitAgentLineLabel(lineName, line.id, line.kind));
         const agent: TransitVehicleAgent = {
           id,
           lineId: line.id,
@@ -6192,8 +6229,8 @@ export class ModernRenderer implements IModernRenderer {
           laneGy: 0,
         };
         initMover(agent, vi / vehCount);
-        agent.originLabel = `${lineName} · Durak ${agent.segIdx + 1}`;
-        agent.destLabel = `${lineName} · Durak ${agent.nextStop + 1}`;
+        agent.originLabel = transitStopLabel(agent, agent.segIdx);
+        agent.destLabel = transitStopLabel(agent, agent.nextStop);
         this.transitVehicles.push(agent);
       }
     }
@@ -6254,8 +6291,8 @@ export class ModernRenderer implements IModernRenderer {
       const prevSeg = tv.segIdx;
       advanceMover(tv, dt, speedMult);
       if (tv.segIdx !== prevSeg) {
-        tv.originLabel = `${tv.lineName} · Durak ${tv.segIdx + 1}`;
-        tv.destLabel = `${tv.lineName} · Durak ${tv.nextStop + 1}`;
+        tv.originLabel = transitStopLabel(tv, tv.segIdx);
+        tv.destLabel = transitStopLabel(tv, tv.nextStop);
       }
 
       sampleRoute(geom, tv.dist, smp);
@@ -7283,10 +7320,12 @@ export class ModernRenderer implements IModernRenderer {
       if (trip) {
         v.originLabel = trip.originLabel;
         v.destLabel = trip.destLabel;
+        v.metaRoute = false;
       } else {
         const meta = buildVehicleMeta(v.id, kind);
         v.originLabel = meta.originLabel;
         v.destLabel = meta.destLabel;
+        v.metaRoute = true;
       }
       return true;
     }
@@ -7318,6 +7357,7 @@ export class ModernRenderer implements IModernRenderer {
           v.ownPath = true;
           v.originLabel = prevDest || candidate.originLabel;
           v.destLabel = candidate.destLabel;
+          v.metaRoute = false;
           return;
         }
       }
@@ -7477,6 +7517,7 @@ export class ModernRenderer implements IModernRenderer {
       roleLabel: meta.roleLabel,
       originLabel: meta.originLabel,
       destLabel: meta.destLabel,
+      metaRoute: true,
       path: null,
       pathIdx: 0,
       ownPath: false,
@@ -9063,8 +9104,8 @@ export class ModernRenderer implements IModernRenderer {
             let lbl: Text | undefined;
             if (rebuildLabels) {
               const badgeText = hasCredits
-                ? `Satın Al · ${nextCost.toLocaleString('tr-TR')} ₵`
-                : `Kilometre Taşı Gerekli`;
+                ? t('ctrl.tileBuy.buy', { cost: nextCost })
+                : t('ctrl.tileBuy.needMilestone');
               lbl = new Text({
                 text: badgeText,
                 style: {
@@ -9309,10 +9350,10 @@ export class ModernRenderer implements IModernRenderer {
       ? `✕ ${p.invalidReason}`
       : p.label
         ? p.cost > 0
-          ? `${p.label} · ${p.cost.toLocaleString('tr-TR')} ₵`
+          ? `${p.label} · ${fmtNum(p.cost)} ₵`
           : p.label
         : p.cost > 0
-          ? `${p.cost.toLocaleString('tr-TR')} ₵`
+          ? `${fmtNum(p.cost)} ₵`
           : '';
 
     if (pillLabel) {
@@ -9444,13 +9485,15 @@ export class ModernRenderer implements IModernRenderer {
   // --- Gerçek Zamanlı Hava/Mevsim/Afet Atmosferi & Araç Takip Kamerası ---
 
   private toFollowedVehicle(v: VehicleAgent): ModernFollowedVehicle {
+    // Rol ve üretilmiş güzergâh etiketleri etkin dilde yeniden yazılır (dil değişimi anında yansır)
+    const meta = buildVehicleMeta(v.id, v.kind);
     return {
       id: v.id,
       kind: v.kind,
       citizenName: v.citizenName,
-      roleLabel: v.roleLabel,
-      originLabel: v.originLabel,
-      destLabel: v.destLabel,
+      roleLabel: meta.roleLabel,
+      originLabel: v.metaRoute && v.originLabel !== '' ? meta.originLabel : tripPlaceText(v.originLabel),
+      destLabel: v.metaRoute && v.destLabel !== '' ? meta.destLabel : tripPlaceText(v.destLabel),
       speedKmh: v.speedKmh,
       gx: Math.round(v.curGx * 10) / 10,
       gy: Math.round(v.curGy * 10) / 10,
@@ -9459,13 +9502,15 @@ export class ModernRenderer implements IModernRenderer {
 
   private toFollowedTransitVehicle(tv: TransitVehicleAgent): ModernFollowedVehicle {
     const kind: ModernFollowedVehicle['kind'] = tv.kind === 'tram' || tv.kind === 'train' ? 'tram' : 'bus';
+    const vKind: VehicleKind = tv.kind === 'bus' ? 'bus' : 'tram';
+    const lineLabel = transitAgentLineLabel(tv.lineName, tv.lineId, tv.kind);
     return {
       id: tv.id,
       kind,
       citizenName: tv.citizenName,
-      roleLabel: tv.roleLabel,
-      originLabel: tv.originLabel,
-      destLabel: tv.destLabel,
+      roleLabel: buildVehicleMeta(tv.id, vKind, lineLabel).roleLabel,
+      originLabel: transitStopLabel(tv, tv.segIdx),
+      destLabel: transitStopLabel(tv, tv.nextStop),
       speedKmh: tv.speedKmh,
       gx: Math.round(tv.curGx * 10) / 10,
       gy: Math.round(tv.curGy * 10) / 10,

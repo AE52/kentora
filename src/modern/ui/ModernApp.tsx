@@ -1,9 +1,31 @@
 // Kentora — Harita Kurulum Ekranı ve Oyun İçi Modern HUD (Preact).
+// Oyuncuya görünen tüm metinler ../i18n sözlüğünden (`ui.` anahtarları) gelir; dil değişince kök bileşen yeniden çizer.
 
 import type { ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { ctl } from '../../controller';
 import { modernSound } from '../audio/modernSound';
+import { catText, difficultyText } from '../i18n/catalogText';
+import {
+  fmtDate,
+  fmtMoney,
+  fmtNum,
+  fmtPct,
+  fmtSignedMoney,
+  LANGS,
+  setLang,
+  t,
+} from '../i18n/i18n';
+import {
+  customMapName,
+  disasterName,
+  financePointLabel,
+  postText,
+  powerTierText,
+  roadLevelText,
+  transitBrokenText,
+  transitLineName,
+} from '../i18n/simText';
 import {
   modernCtl,
   TERRAFORM_BRUSH_SIZES,
@@ -24,23 +46,18 @@ import {
   POWER_LINE_COST_PER_CELL,
   ROAD_CATALOG,
   ROAD_LIST,
-  SPECIALIZATION_CATALOG,
   SPECIALIZATION_LIST,
   TERRAFORM_COST_BY_MODE,
-  ZONE_CATALOG,
   ZONE_LIST,
-  type ModernActiveSpecialization,
   type ModernBuildingDef,
 } from '../sim/catalog';
 import { deleteCustomMap, loadCustomMaps } from '../sim/modernGame';
-import { POWER_TIER_LABELS } from '../sim/networks';
 import {
   POWER_MAX_WATER_SPAN,
   ROAD_LEVEL_MAX,
   ROAD_LEVEL_MIN,
   roadCellBuildCost,
   roadCellUpkeepMult,
-  roadLevelLabel,
 } from '../sim/roadElevation';
 import { TERRAIN_GRASS, TERRAIN_WATER } from '../sim/types';
 import type {
@@ -61,6 +78,7 @@ import type {
   ModernTransitKind,
   ModernWeatherCondition,
 } from '../sim/types';
+import { useLang } from './useLang';
 import './ModernApp.css';
 
 function useModernCtl(): void {
@@ -73,17 +91,14 @@ function useModernCtl(): void {
   }, []);
 }
 
-const fmtNum = (n: number) => Math.round(n).toLocaleString('tr-TR');
-const fmtMoney = (n: number) => `₵${Math.round(n).toLocaleString('tr-TR')}`;
-const fmtSignedMoney = (n: number) => `${n >= 0 ? '+' : '−'}₵${Math.abs(Math.round(n)).toLocaleString('tr-TR')}`;
-
+/** Grafik ekseni için kısa para (tr: 12B₵ · en: 12K₵). Ondalık ayırıcı bilinçli olarak noktadır (eski görünüm). */
 function fmtAxisMoney(n: number): string {
   const abs = Math.abs(n);
   const sign = n > 0 ? '+' : n < 0 ? '−' : '';
-  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M₵`;
-  if (abs >= 10_000) return `${sign}${Math.round(abs / 1_000)}B₵`;
-  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}B₵`;
-  return `${sign}${Math.round(abs)}₵`;
+  if (abs >= 1_000_000) return t('ui.axis.millions', { sign, v: (abs / 1_000_000).toFixed(1) });
+  if (abs >= 10_000) return t('ui.axis.thousands', { sign, v: String(Math.round(abs / 1_000)) });
+  if (abs >= 1_000) return t('ui.axis.thousands', { sign, v: (abs / 1_000).toFixed(1) });
+  return t('ui.axis.units', { sign, v: String(Math.round(abs)) });
 }
 
 function fmtHour(hour: number): string {
@@ -92,24 +107,28 @@ function fmtHour(hour: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
-function fmtDate(y: number, m: number, d: number): string {
-  return `${String(d).padStart(2, '0')}.${String(m).padStart(2, '0')}.${y}`;
+/** İşaretli yüzde (+%5 / +5%). */
+function fmtSignedPct(n: number): string {
+  return `${n > 0 ? '+' : ''}${fmtPct(n)}`;
 }
 
-const SEASON_LABELS: Record<ModernSeason, string> = {
-  spring: 'İlkbahar',
-  summer: 'Yaz',
-  autumn: 'Sonbahar',
-  winter: 'Kış',
+const SEASON_IDS: readonly ModernSeason[] = ['spring', 'summer', 'autumn', 'winter'];
+
+function seasonText(s: ModernSeason): string {
+  return t(`ui.season.${SEASON_IDS.includes(s) ? s : 'winter'}`);
+}
+
+const WEATHER_ICONS: Record<ModernWeatherCondition, string> = {
+  sunny: '☀',
+  cloudy: '⛅',
+  rain: '🌧',
+  fog: '🌫',
+  snow: '❄',
 };
 
-const WEATHER_META: Record<ModernWeatherCondition, { icon: string; label: string }> = {
-  sunny: { icon: '☀', label: 'Güneşli' },
-  cloudy: { icon: '⛅', label: 'Bulutlu' },
-  rain: { icon: '🌧', label: 'Yağmurlu' },
-  fog: { icon: '🌫', label: 'Sisli' },
-  snow: { icon: '❄', label: 'Karlı' },
-};
+function weatherText(w: ModernWeatherCondition): string {
+  return t(`ui.weather.${w}`);
+}
 
 const VEHICLE_KIND_ICONS: Record<ModernFollowedVehicle['kind'], string> = {
   car: '🚗',
@@ -131,20 +150,22 @@ const SPEC_ICONS: Record<ModernDistrictSpecialization, string> = {
   eco_res: '🌿',
 };
 
-const TERRAFORM_TOOLS: readonly {
-  mode: ModernTerraformMode;
-  icon: string;
-  label: string;
-  desc: string;
-}[] = [
-  { mode: 'raise', icon: '⬆', label: 'Yükselt', desc: 'Basılı tut: tepe yükselt' },
-  { mode: 'lower', icon: '⬇', label: 'Alçalt', desc: 'Basılı tut: kaz / deniz seviyesi altı su olur' },
-  { mode: 'level', icon: '═', label: 'Düzle', desc: 'İlk tıklanan yüksekliğe eşitle' },
-  { mode: 'slope', icon: '◢', label: 'Eğim', desc: 'Sürükle: iki nokta arasında rampa' },
-  { mode: 'smooth', icon: '〰', label: 'Yumuşat', desc: 'Basılı tut: sert kenarları yumuşat' },
-  { mode: 'trees', icon: '🌲', label: 'Ağaç Dik', desc: 'Orman alanı oluştur' },
-  { mode: 'clear_trees', icon: '🪓', label: 'Ağaç Kes', desc: 'Ormanı temizle' },
+/** Arazi araçları; ad/açıklama `ui.tf.<mode>` ve `ui.tf.<mode>.desc` anahtarlarından gelir. */
+const TERRAFORM_TOOLS: readonly { mode: ModernTerraformMode; icon: string }[] = [
+  { mode: 'raise', icon: '⬆' },
+  { mode: 'lower', icon: '⬇' },
+  { mode: 'level', icon: '═' },
+  { mode: 'slope', icon: '◢' },
+  { mode: 'smooth', icon: '〰' },
+  { mode: 'trees', icon: '🌲' },
+  { mode: 'clear_trees', icon: '🪓' },
 ];
+
+const tfLabel = (mode: ModernTerraformMode) => t(`ui.tf.${mode}`);
+const tfDesc = (mode: ModernTerraformMode) => t(`ui.tf.${mode}.desc`);
+
+/** Fırça gücü seçenekleri (1 hafif · 2 orta · 3 güçlü). */
+const BRUSH_STRENGTHS = [1, 2, 3] as const;
 
 const BUILDING_THUMB_MAP: Record<string, string> = {
   wind_turbine: 'wind_turbine',
@@ -185,101 +206,105 @@ const BUILDING_THUMB_MAP: Record<string, string> = {
   airport_terminal: 'airport_terminal',
 };
 
-const ALERT_LABELS: Record<ModernAlertKind, string> = {
-  no_power: '⚡ Elektrik Yok',
-  no_water: '💧 Su Yok',
-  no_sewage: '🚰 Kanalizasyon Yok',
-  no_road: '🛣 Yol Bağlantısı Yok',
-  high_pollution: '☣ Yüksek Kirlilik',
-  high_noise: '🔊 Yüksek Gürültü',
-  no_workers: '👷 İşçi Eksik',
-  no_customers: '🛍 Müşteri Az',
-  high_tax: '💸 Yüksek Vergi',
-  garbage: '🗑 Çöp Birikimi',
-  unhappy: '😟 Mutsuz',
-};
+/** Bina uyarı etiketi (`ui.alert.<tür>`). */
+const alertText = (kind: ModernAlertKind) => t(`ui.alert.${kind}`);
 
 interface OverlayMeta {
   id: ModernOverlay;
-  label: string;
-  low: string;
-  high: string;
   gradient: string;
 }
 
+/** Bilgi katmanları; ad `ui.overlay.<id>`, lejant uçları `ui.overlay.<id>.low/high`. */
 const OVERLAY_LIST: readonly OverlayMeta[] = [
-  { id: 'none', label: 'Kapalı', low: '', high: '', gradient: '' },
-  { id: 'power', label: 'Elektrik', low: 'Kesik', high: 'Enerjili', gradient: 'linear-gradient(90deg, #4b2330, #f0b44c, #68f0b8)' },
-  { id: 'water', label: 'Su & Boru', low: 'Kuru', high: 'Su + Atık', gradient: 'linear-gradient(90deg, #273147, #4e8df5, #3ec49a)' },
-  { id: 'traffic', label: 'Trafik', low: 'Akıcı', high: 'Yoğun', gradient: 'linear-gradient(90deg, #3ec49a, #f0b44c, #e85468)' },
-  { id: 'land_value', label: 'Arazi Değeri', low: 'Düşük', high: 'Prestijli', gradient: 'linear-gradient(90deg, #2c3a55, #3ec49a, #f0b44c)' },
-  { id: 'pollution', label: 'Kirlilik', low: 'Temiz', high: 'Kirli', gradient: 'linear-gradient(90deg, #24383b, #a87236, #b8324c)' },
-  { id: 'noise', label: 'Gürültü', low: 'Sessiz', high: 'Gürültülü', gradient: 'linear-gradient(90deg, #283650, #f0b44c, #e85468)' },
-  { id: 'wind', label: 'Rüzgâr', low: '2 MW', high: '16 MW', gradient: 'linear-gradient(90deg, #1d2a42, #4e8df5, #68f0d8)' },
-  { id: 'resources', label: 'Kaynaklar', low: 'Tarım / Orman', high: 'Petrol / Maden', gradient: 'linear-gradient(90deg, #4e9e56, #d99b38, #7b66a8)' },
-  { id: 'health', label: 'Sağlık', low: 'Kapsama Dışı', high: 'Klinik Etkisi', gradient: 'linear-gradient(90deg, #222c40, #3ec49a)' },
-  { id: 'fire', label: 'İtfaiye', low: 'Riskli', high: 'Güvenli', gradient: 'linear-gradient(90deg, #222c40, #e86a4a)' },
-  { id: 'police', label: 'Polis', low: 'Düşük', high: 'Asayiş Tam', gradient: 'linear-gradient(90deg, #222c40, #4e8df5)' },
-  { id: 'education', label: 'Eğitim', low: 'Okulsuz', high: 'Yüksek Kapsama', gradient: 'linear-gradient(90deg, #222c40, #6dc4e8)' },
-  { id: 'transit', label: 'Toplu Taşıma', low: 'Otobüs · Tramvay', high: 'Metro · Tren · Vapur', gradient: 'linear-gradient(90deg, #38bdf8, #3ec49a, #a855f7, #f59e0b, #06b6d4)' },
+  { id: 'none', gradient: '' },
+  { id: 'power', gradient: 'linear-gradient(90deg, #4b2330, #f0b44c, #68f0b8)' },
+  { id: 'water', gradient: 'linear-gradient(90deg, #273147, #4e8df5, #3ec49a)' },
+  { id: 'traffic', gradient: 'linear-gradient(90deg, #3ec49a, #f0b44c, #e85468)' },
+  { id: 'land_value', gradient: 'linear-gradient(90deg, #2c3a55, #3ec49a, #f0b44c)' },
+  { id: 'pollution', gradient: 'linear-gradient(90deg, #24383b, #a87236, #b8324c)' },
+  { id: 'noise', gradient: 'linear-gradient(90deg, #283650, #f0b44c, #e85468)' },
+  { id: 'wind', gradient: 'linear-gradient(90deg, #1d2a42, #4e8df5, #68f0d8)' },
+  { id: 'resources', gradient: 'linear-gradient(90deg, #4e9e56, #d99b38, #7b66a8)' },
+  { id: 'health', gradient: 'linear-gradient(90deg, #222c40, #3ec49a)' },
+  { id: 'fire', gradient: 'linear-gradient(90deg, #222c40, #e86a4a)' },
+  { id: 'police', gradient: 'linear-gradient(90deg, #222c40, #4e8df5)' },
+  { id: 'education', gradient: 'linear-gradient(90deg, #222c40, #6dc4e8)' },
+  { id: 'transit', gradient: 'linear-gradient(90deg, #38bdf8, #3ec49a, #a855f7, #f59e0b, #06b6d4)' },
 ];
 
-const MAP_CONNECTIONS: Record<ModernMapId, readonly string[]> = {
-  marmar_koyu: ['🛣 Kuzey Otoyolu', '🚆 Demiryolu', '🚢 Deniz Körfezi', '💨 Güçlü Rüzgâr'],
-  dicleyaka: ['🛣 Doğu-Batı Otoyolu', '🚆 Vadi Hattı', '🌊 Geniş Nehir', '🌾 Bereketli Delta'],
-  bozdag: ['🛣 Vadi Otoyolu', '🚆 Dağ Demiryolu', '⛰ Zengin Maden', '🌲 Gür Orman'],
-};
+const overlayLabel = (id: ModernOverlay) => t(`ui.overlay.${id}`);
+
+/** Harita kartındaki bağlantı/özellik etiketleri (`ui.mapTag.<harita>.<i>`). */
+const MAP_TAG_COUNT = 4;
 
 const START_MONEY_PRESETS = [
-  { amount: 75_000, label: 'Normal', tag: '₵75.000' },
-  { amount: 150_000, label: 'Rahat', tag: '₵150.000' },
-  { amount: 500_000, label: 'Geniş', tag: '₵500.000' },
+  { amount: 75_000, labelKey: 'ui.setup.money.normal' },
+  { amount: 150_000, labelKey: 'ui.setup.money.comfy' },
+  { amount: 500_000, labelKey: 'ui.setup.money.wide' },
 ] as const;
 
-const ZONE_TAX_ROWS: readonly { key: ModernDetailedTaxZoneKey; label: string }[] = [
-  { key: 'res_low', label: 'Düşük Konut' },
-  { key: 'res_high', label: 'Yüksek Konut' },
-  { key: 'com_low', label: 'Düşük Ticaret' },
-  { key: 'com_high', label: 'Yüksek Ticaret' },
-  { key: 'ind', label: 'Sanayi' },
-  { key: 'office', label: 'Ofis' },
+/** Vergi satırları (`ui.tax.<anahtar>`). */
+const ZONE_TAX_ROWS: readonly ModernDetailedTaxZoneKey[] = ['res_low', 'res_high', 'com_low', 'com_high', 'ind', 'office'];
+
+/** Hizmet bütçesi satırları (`ui.svcBudget.<anahtar>`). */
+const BUDGET_ROWS: readonly ModernServiceBudgetKey[] = [
+  'power',
+  'water',
+  'health',
+  'fire',
+  'police',
+  'education',
+  'garbage',
+  'parks',
+  'transit',
 ];
 
-const BUDGET_ROWS: readonly { key: ModernServiceBudgetKey; label: string }[] = [
-  { key: 'power', label: '⚡ Elektrik' },
-  { key: 'water', label: '💧 Su & Arıtma' },
-  { key: 'health', label: '🏥 Sağlık' },
-  { key: 'fire', label: '🚒 İtfaiye' },
-  { key: 'police', label: '🚓 Polis' },
-  { key: 'education', label: '🎓 Eğitim' },
-  { key: 'garbage', label: '🗑 Çöp & Temizlik' },
-  { key: 'parks', label: '🌳 Park & Meydan' },
-  { key: 'transit', label: '🚌 Toplu Taşıma' },
+/** Hat türleri; ad `ui.transitKind.<tür>`, kısa ad `ui.transitKind.<tür>.short`. */
+const TRANSIT_LINE_KINDS: readonly { kind: ModernTransitKind; icon: string }[] = [
+  { kind: 'bus', icon: '🚌' },
+  { kind: 'tram', icon: '🚊' },
+  { kind: 'metro', icon: '🚇' },
+  { kind: 'train', icon: '🚆' },
+  { kind: 'ferry', icon: '⛴' },
 ];
 
-const TRANSIT_LINE_KINDS: readonly { kind: ModernTransitKind; icon: string; label: string; short: string }[] = [
-  { kind: 'bus', icon: '🚌', label: 'Otobüs Hattı', short: 'Otobüs' },
-  { kind: 'tram', icon: '🚊', label: 'Tramvay Hattı', short: 'Tramvay' },
-  { kind: 'metro', icon: '🚇', label: 'Metro Hattı', short: 'Metro' },
-  { kind: 'train', icon: '🚆', label: 'Tren Hattı', short: 'Tren' },
-  { kind: 'ferry', icon: '⛴', label: 'Vapur Hattı', short: 'Vapur' },
-];
-
-const TRANSIT_KIND_REQUIREMENT: Record<ModernTransitKind, string> = {
-  bus: 'Durakları yol karolarına tıklayın; otobüs gerçek yol ağını izler.',
-  tram: 'Durakları yollara tıklayın; tramvay rayı kullandığı yollara döşenir (otoyola giremez).',
-  metro: 'İstasyon girişlerini yol veya boş arsaya koyun; tünel yeraltından geçer.',
-  train: 'Önce Şehir Tren Garı kurun; garlara tıklayın, aralarına demiryolu döşenir.',
-  ferry: 'Önce kıyıya Vapur İskelesi kurun; iskelelere tıklayın, vapur su yolunu izler.',
-};
+const transitKindLabel = (k: ModernTransitKind) => t(`ui.transitKind.${k}`);
+const transitKindShort = (k: ModernTransitKind) => t(`ui.transitKind.${k}.short`);
+const transitKindRequirement = (k: ModernTransitKind) => t(`ui.transitReq.${k}`);
 
 export function ModernApp() {
   useModernCtl();
+  useLang();
 
   if (ctl.screen === 'modern_setup') {
     return <ModernSetupScreen />;
   }
   return <ModernInGameHud />;
+}
+
+/** TR / EN dil seçici (kurulum ekranı ve oyun içi ayarlar). */
+function LangToggle() {
+  const lang = useLang();
+  return (
+    <div class="mod-seg mod-lang-seg" role="group" aria-label={t('common.language')} title={t('common.language')}>
+      {LANGS.map((l) => (
+        <button
+          key={l}
+          type="button"
+          class={lang === l ? 'active' : ''}
+          title={t(`common.lang.${l}`)}
+          aria-pressed={lang === l}
+          onClick={() => {
+            if (lang === l) return;
+            modernSound.play('click');
+            setLang(l);
+          }}
+        >
+          {t(`common.langShort.${l}`)}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 /* =====================================================================
@@ -435,35 +460,34 @@ function ModernSetupScreen() {
           <div class="mod-setup-title-wrap">
             <div class="mod-setup-logo">🏙</div>
             <div>
-              <h2 class="mod-setup-title">Kentora</h2>
-              <div class="mod-setup-sub">
-                Yol ağı, RCI+Ofis imarı, elektrik/su şebekesi ve canlı günümüz metropolü kurun
-              </div>
+              <h2 class="mod-setup-title">{t('ui.setup.title')}</h2>
+              <div class="mod-setup-sub">{t('ui.setup.subtitle')}</div>
             </div>
           </div>
           <div class="mod-setup-head-actions">
+            <LangToggle />
             <button
               type="button"
               class="mod-btn-editor"
               disabled={busy}
-              title="Kendi arazinizi, ormanlarınızı ve otoyollarınızı tasarlayın"
+              title={t('ui.setup.editorTitle')}
               onClick={onOpenEditor}
             >
-              🗺 Harita Düzenleyici
+              {t('ui.setup.editor')}
             </button>
             {hasSaved && (
               <button class="mod-btn-sage" disabled={busy} onClick={onContinue}>
-                ▶ Kayıtlı Şehre Devam Et
+                {t('ui.setup.continue')}
               </button>
             )}
             <button class="mod-btn-ghost" disabled={busy} onClick={() => ctl.exitModernToMenu()}>
-              ← Ana Menü
+              {t('ui.setup.mainMenu')}
             </button>
           </div>
         </div>
 
         <div>
-          <div class="mod-section-label">1 · Harita Seçimi (3 Özgün Coğrafya)</div>
+          <div class="mod-section-label">{t('ui.setup.step1')}</div>
           <div class="mod-map-grid">
             {MAP_LIST.map((m) => {
               const sel = selectedCustomId === null && m.id === mapId;
@@ -477,36 +501,36 @@ function ModernSetupScreen() {
                   <div class="mod-map-preview">
                     <MapSketch mapId={m.id} />
                     <span class={'mod-map-diff' + (m.difficulty === 'Orta' ? ' mid' : '')}>
-                      {m.difficulty}
+                      {difficultyText(m.difficulty)}
                     </span>
                   </div>
                   <div class="mod-map-name-row">
-                    <span class="mod-map-name">{m.name}</span>
-                    <span class="mod-map-buildable">%{m.buildablePct} İnşa Alanı</span>
+                    <span class="mod-map-name">{catText('map', m.id)}</span>
+                    <span class="mod-map-buildable">{t('ui.setup.buildable', { p: m.buildablePct })}</span>
                   </div>
-                  <p class="mod-map-desc">{m.description}</p>
+                  <p class="mod-map-desc">{catText('map', m.id, 'description')}</p>
                   <div class="mod-map-tags">
-                    {MAP_CONNECTIONS[m.id].map((t, i) => (
+                    {Array.from({ length: MAP_TAG_COUNT }, (_, i) => (
                       <span key={i} class={'mod-tag' + (i === 0 ? ' hi' : '')}>
-                        {t}
+                        {t(`ui.mapTag.${m.id}.${i}`)}
                       </span>
                     ))}
                   </div>
                   <div class="mod-map-ratings">
                     <div class="mod-rating-row">
-                      <span>Rüzgâr</span>
+                      <span>{t('ui.setup.rating.wind')}</span>
                       <RatingDots value={m.windRating} sage />
                     </div>
                     <div class="mod-rating-row">
-                      <span>Su Kaynağı</span>
+                      <span>{t('ui.setup.rating.water')}</span>
                       <RatingDots value={m.waterRating} sage />
                     </div>
                     <div class="mod-rating-row">
-                      <span>Verimlilik</span>
+                      <span>{t('ui.setup.rating.fertile')}</span>
                       <RatingDots value={m.fertileRating} />
                     </div>
                     <div class="mod-rating-row">
-                      <span>Maden/Petrol</span>
+                      <span>{t('ui.setup.rating.ore')}</span>
                       <RatingDots value={Math.max(m.oreRating, m.oilRating)} />
                     </div>
                   </div>
@@ -518,13 +542,13 @@ function ModernSetupScreen() {
           {customMaps.length > 0 && (
             <div class="mod-custom-maps-sec">
               <div class="mod-section-label" style={{ marginTop: '10px' }}>
-                Özel Haritalarım ({customMaps.length})
+                {t('ui.setup.customMaps', { n: String(customMaps.length) })}
               </div>
               <div class="mod-custom-map-grid">
                 {customMaps.map((cm) => {
                   const sel = selectedCustomId === cm.id;
                   const dt = new Date(cm.createdAt);
-                  const dateTxt = `${String(dt.getDate()).padStart(2, '0')}.${String(dt.getMonth() + 1).padStart(2, '0')}.${dt.getFullYear()}`;
+                  const dateTxt = fmtDate(dt.getFullYear(), dt.getMonth() + 1, dt.getDate());
                   return (
                     <div
                       key={cm.id}
@@ -537,7 +561,7 @@ function ModernSetupScreen() {
                       }}
                     >
                       <div class="mod-custom-map-info">
-                        <span class="mod-custom-map-name">🗺 {cm.name}</span>
+                        <span class="mod-custom-map-name">🗺 {customMapName(cm.name)}</span>
                         <span class="mod-setup-hint" style={{ fontSize: '10.5px' }}>
                           {cm.w}×{cm.h} · {dateTxt}
                         </span>
@@ -545,7 +569,7 @@ function ModernSetupScreen() {
                       <button
                         type="button"
                         class="mod-mini-btn danger"
-                        title="Özel haritayı sil"
+                        title={t('ui.setup.deleteCustomMap')}
                         onClick={(e) => onDeleteCustomMap(e as unknown as MouseEvent, cm.id)}
                       >
                         🗑
@@ -560,24 +584,29 @@ function ModernSetupScreen() {
 
         <div class="mod-setup-config">
           <div class="mod-field">
-            <div class="mod-section-label">2 · Şehir Adı</div>
+            <div class="mod-section-label">{t('ui.setup.step2')}</div>
             <input
               type="text"
               value={cityName}
               maxLength={32}
-              placeholder="Şehir adını girin..."
+              placeholder={t('ui.setup.cityNamePlaceholder')}
               onInput={(e) => {
                 setCustomName(true);
                 setCityName((e.target as HTMLInputElement).value);
               }}
             />
             <span class="mod-setup-hint">
-              {mapW}×{mapH} harita · {tileGridCols}×{tileGridCols} ({totalMapTiles}) genişletilebilir kare
+              {t('ui.setup.mapSize', {
+                w: String(mapW),
+                h: String(mapH),
+                cols: String(tileGridCols),
+                n: String(totalMapTiles),
+              })}
             </span>
           </div>
 
           <div class="mod-field">
-            <div class="mod-section-label">3 · Başlangıç Bütçesi</div>
+            <div class="mod-section-label">{t('ui.setup.step3')}</div>
             <div class="mod-money-pills">
               {START_MONEY_PRESETS.map((p) => (
                 <button
@@ -590,15 +619,15 @@ function ModernSetupScreen() {
                     setStartMoney(p.amount);
                   }}
                 >
-                  <strong>{p.tag}</strong>
-                  <span>{p.label}</span>
+                  <strong>{fmtMoney(p.amount)}</strong>
+                  <span>{t(p.labelKey)}</span>
                 </button>
               ))}
             </div>
           </div>
 
           <div class="mod-field">
-            <div class="mod-section-label">4 · Serbest / Sandbox Seçenekleri</div>
+            <div class="mod-section-label">{t('ui.setup.step4')}</div>
             <div class="mod-sandbox-list">
               <label class="mod-toggle">
                 <input
@@ -606,7 +635,7 @@ function ModernSetupScreen() {
                   checked={unlimitedMoney}
                   onChange={(e) => setUnlimitedMoney((e.target as HTMLInputElement).checked)}
                 />
-                <span>Sınırsız Para (Hazine limiti olmadan inşa et)</span>
+                <span>{t('ui.setup.optUnlimitedMoney')}</span>
               </label>
               <label class="mod-toggle">
                 <input
@@ -614,7 +643,7 @@ function ModernSetupScreen() {
                   checked={unlockAllTiles}
                   onChange={(e) => setUnlockAllTiles((e.target as HTMLInputElement).checked)}
                 />
-                <span>Tüm Harita Kareleri Açık ({totalMapTiles}/{totalMapTiles} kare)</span>
+                <span>{t('ui.setup.optAllTiles', { n: String(totalMapTiles) })}</span>
               </label>
               <label class="mod-toggle">
                 <input
@@ -622,7 +651,7 @@ function ModernSetupScreen() {
                   checked={unlockAll}
                   onChange={(e) => setUnlockAll((e.target as HTMLInputElement).checked)}
                 />
-                <span>Tüm Kilometre Taşları Açık (Otoyol, Gökdelen, Arıtma)</span>
+                <span>{t('ui.setup.optUnlockAll')}</span>
               </label>
               <label class="mod-toggle">
                 <input
@@ -630,7 +659,7 @@ function ModernSetupScreen() {
                   checked={disasters}
                   onChange={(e) => setDisasters((e.target as HTMLInputElement).checked)}
                 />
-                <span>Doğal Afetler (Fırtına, Sıcak Dalgası, Deprem)</span>
+                <span>{t('ui.setup.optDisasters')}</span>
               </label>
             </div>
           </div>
@@ -638,10 +667,10 @@ function ModernSetupScreen() {
 
         <div class="mod-setup-foot">
           <div class="mod-setup-hint">
-            İpucu: Haritada orta/sağ tuş veya WASD ile gezin, tekerlekle yakınlaşın. Kayıtlar bu tarayıcıda saklanır.
+            {t('ui.setup.hint')} {t('ui.setup.saveNote')}
           </div>
           <button class="mod-btn-coral mod-launch-btn" disabled={busy} onClick={onLaunch}>
-            {busy ? 'Şehir Hazırlanıyor…' : '🏙 Şehri Kur'}
+            {busy ? t('ui.setup.launching') : t('ui.setup.launch')}
           </button>
         </div>
       </div>
@@ -654,37 +683,37 @@ function ModernSetupScreen() {
    ===================================================================== */
 
 function ModernMapEditorBar() {
-  const t = modernCtl.tool;
-  const isTerraform = t.kind === 'terraform';
-  const isHighway = t.kind === 'road' && t.roadType === 'highway';
-  const isBulldoze = t.kind === 'bulldoze';
+  const tool = modernCtl.tool;
+  const isTerraform = tool.kind === 'terraform';
+  const isHighway = tool.kind === 'road' && tool.roadType === 'highway';
+  const isBulldoze = tool.kind === 'bulldoze';
 
   return (
     <header class="mod-editor-bar">
       <div class="mod-editor-left">
-        <span class="mod-editor-badge">🗺 Harita Düzenleyici</span>
+        <span class="mod-editor-badge">{t('ui.setup.editor')}</span>
         <input
           type="text"
           class="mod-editor-name"
           value={modernCtl.editorMapName}
           maxLength={40}
-          placeholder="Özel harita adı..."
+          placeholder={t('ui.editor.namePlaceholder')}
           onInput={(e) => modernCtl.setEditorMapName((e.target as HTMLInputElement).value)}
         />
       </div>
 
       <div class="mod-editor-tools">
         {TERRAFORM_TOOLS.map((item) => {
-          const active = isTerraform && (t.terraformMode ?? modernCtl.selectedTerraformMode) === item.mode;
+          const active = isTerraform && (tool.terraformMode ?? modernCtl.selectedTerraformMode) === item.mode;
           return (
             <button
               key={item.mode}
               type="button"
               class={'mod-submode-btn' + (active ? ' active' : '')}
-              title={item.desc}
+              title={tfDesc(item.mode)}
               onClick={() => modernCtl.selectTerraformMode(item.mode)}
             >
-              {item.icon} {item.label}
+              {item.icon} {tfLabel(item.mode)}
             </button>
           );
         })}
@@ -692,26 +721,26 @@ function ModernMapEditorBar() {
         <button
           type="button"
           class={'mod-submode-btn' + (isHighway ? ' active' : '')}
-          title="Harita geneline şehirlerarası otoyol çiz"
+          title={t('ui.editor.highwayTitle')}
           onClick={() => modernCtl.selectEditorHighway()}
         >
-          🛣 Otoyol
+          {t('ui.editor.highway')}
         </button>
 
         <button
           type="button"
           class={'mod-submode-btn' + (isBulldoze ? ' active' : '')}
-          title="Yol veya öge sil (B)"
+          title={t('ui.editor.bulldozeTitle')}
           onClick={() => {
             modernSound.play('click');
             modernCtl.setTool({ kind: 'bulldoze' });
           }}
         >
-          🚜 Sil
+          {t('ui.editor.bulldoze')}
         </button>
 
         {isTerraform && (
-          <div class="mod-seg" title="Fırça Boyutu">
+          <div class="mod-seg" title={t('ui.brush.size')}>
             {TERRAFORM_BRUSH_SIZES.map((sz) => (
               <button
                 key={sz}
@@ -725,19 +754,15 @@ function ModernMapEditorBar() {
           </div>
         )}
         {isTerraform && (
-          <div class="mod-seg" title="Fırça Gücü">
-            {([
-              [1, 'Hafif'],
-              [2, 'Orta'],
-              [3, 'Güçlü'],
-            ] as const).map(([st, lbl]) => (
+          <div class="mod-seg" title={t('ui.brush.strength')}>
+            {BRUSH_STRENGTHS.map((st) => (
               <button
                 key={st}
                 type="button"
                 class={modernCtl.terraformStrength === st ? 'active' : ''}
                 onClick={() => modernCtl.setTerraformStrength(st)}
               >
-                {lbl}
+                {t(`ui.brush.strength.${st}`)}
               </button>
             ))}
           </div>
@@ -747,7 +772,7 @@ function ModernMapEditorBar() {
           type="button"
           class="mod-icon-btn"
           disabled={!modernCtl.canUndo()}
-          title="Son İşlemi Geri Al (Ctrl+Z)"
+          title={t('ui.undoTitle')}
           onClick={() => modernCtl.undoLastAction()}
         >
           ↩
@@ -758,25 +783,25 @@ function ModernMapEditorBar() {
         <button
           type="button"
           class="mod-btn-sage mod-editor-act-btn"
-          title="Özel haritayı kaydet (Ctrl+S)"
+          title={t('ui.editor.saveTitle')}
           onClick={() => modernCtl.saveEditorMap()}
         >
-          💾 Haritayı Kaydet
+          {t('ui.editor.save')}
         </button>
         <button
           type="button"
           class="mod-btn-coral mod-editor-act-btn"
-          title="Kaydet ve bu haritada yeni şehir kur"
+          title={t('ui.editor.playTitle')}
           onClick={() => modernCtl.playFromEditor()}
         >
-          ▶ Bu Haritada Oyna
+          {t('ui.editor.play')}
         </button>
         <button
           type="button"
           class="mod-btn-ghost mod-editor-act-btn"
           onClick={() => modernCtl.exitEditorToSetup()}
         >
-          ← Kuruluma Dön
+          {t('ui.editor.backToSetup')}
         </button>
       </div>
     </header>
@@ -790,15 +815,16 @@ function ModernDisasterBanner() {
   return (
     <div class="mod-disaster-banner">
       <span>
-        {icon} <strong>AFET: {dis.name}</strong> · {dis.remainingDays} gün kaldı · Toparlanma %{dis.recoveryPct}
+        {icon} <strong>{t('ui.disaster.title', { name: disasterName(dis.kind, dis.name) })}</strong> ·{' '}
+        {t('ui.disaster.status', { days: dis.remainingDays, pct: fmtPct(dis.recoveryPct) })}
       </span>
       <button
         type="button"
         class="mod-mini-pill-btn"
-        title="Afet merkezine odaklan"
+        title={t('ui.disaster.focusTitle')}
         onClick={() => modernCtl.focusActiveDisaster()}
       >
-        🎯 Odaklan
+        {t('ui.focus')}
       </button>
     </div>
   );
@@ -825,9 +851,9 @@ function VehicleFollowCard({ drawerOpen }: { drawerOpen: boolean }) {
             <div class="mod-follow-role">{v.roleLabel}</div>
           </div>
         </div>
-        <span class="mod-pill ok">{Math.round(v.speedKmh)} km/s</span>
+        <span class="mod-pill ok">{t('ui.kmh', { v: String(Math.round(v.speedKmh)) })}</span>
       </div>
-      <div class="mod-follow-route" title={`Güzergâh: ${v.originLabel} → ${v.destLabel}`}>
+      <div class="mod-follow-route" title={t('ui.follow.route', { from: v.originLabel, to: v.destLabel })}>
         <div class="mod-follow-stop">
           <span class="mod-follow-dot origin" aria-hidden="true" />
           <span class="mod-follow-stop-lbl">{v.originLabel}</span>
@@ -844,14 +870,14 @@ function VehicleFollowCard({ drawerOpen }: { drawerOpen: boolean }) {
           class="mod-submode-btn"
           onClick={() => modernCtl.followRandomVehicle()}
         >
-          🔀 Başka Araç
+          {t('ui.follow.another')}
         </button>
         <button
           type="button"
           class="mod-submode-btn mod-btn-danger"
           onClick={() => modernCtl.stopFollowingVehicle()}
         >
-          ✕ Takibi Bırak
+          {t('ui.follow.stop')}
         </button>
       </div>
     </div>
@@ -891,18 +917,18 @@ function ModernInGameHud() {
     return (
       <div class="modern-root">
         <div class="mod-photo-bar">
-          <span class="mod-photo-title">📷 Fotoğraf</span>
+          <span class="mod-photo-title">{t('ui.photo.title')}</span>
           <span class="mod-photo-time">
             {dayIcon} {fmtHour(modernCtl.dayHour)}
           </span>
           <span class="mod-photo-sep">|</span>
-          <div class="mod-photo-group" role="group" aria-label="Saat Dilimi">
+          <div class="mod-photo-group" role="group" aria-label={t('ui.photo.timeOfDay')}>
             {(
               [
-                ['morning', '🌅 Şafak'],
-                ['noon', '☀ Öğle'],
-                ['sunset', '🌇 Altın'],
-                ['night', '🌙 Gece'],
+                ['morning', t('ui.photo.dawn')],
+                ['noon', t('ui.time.noon')],
+                ['sunset', t('ui.photo.golden')],
+                ['night', t('ui.time.night')],
               ] as [ModernDayTimeMode, string][]
             ).map(([m, lbl]) => (
               <button
@@ -916,14 +942,14 @@ function ModernInGameHud() {
             ))}
           </div>
           <span class="mod-photo-sep">|</span>
-          <div class="mod-photo-group" role="group" aria-label="Canlı Hava Önizlemesi">
+          <div class="mod-photo-group" role="group" aria-label={t('ui.photo.weatherPreview')}>
             {(
               [
-                [null, '🔄', 'Doğal Hava'],
-                ['sunny', '☀', 'Güneş'],
-                ['rain', '🌧', 'Yağmur'],
-                ['fog', '🌫', 'Sis'],
-                ['snow', '❄', 'Kar'],
+                [null, '🔄', t('ui.photo.naturalWeather')],
+                ['sunny', '☀', t('ui.photo.sun')],
+                ['rain', '🌧', t('ui.photo.rain')],
+                ['fog', '🌫', t('ui.photo.fog')],
+                ['snow', '❄', t('ui.photo.snow')],
               ] as [ModernWeatherCondition | null, string, string][]
             ).map(([w, ico, ttl]) => (
               <button
@@ -941,18 +967,18 @@ function ModernInGameHud() {
           <button
             type="button"
             class="mod-photo-save"
-            title="Yüksek kaliteli PNG ekran görüntüsü indir"
+            title={t('ui.photo.saveTitle')}
             onClick={() => modernCtl.capturePhotoPng()}
           >
-            {modernCtl.photoFlashText ?? '📸 Kaydet (PNG)'}
+            {modernCtl.photoFlashText ?? t('ui.photo.save')}
           </button>
           <button
             type="button"
             class="mod-photo-exit"
-            title="Fotoğraf Modundan Çık (F9 / Esc)"
+            title={t('ui.photo.exitTitle')}
             onClick={() => modernCtl.toggleHudHidden()}
           >
-            Çık (F9)
+            {t('ui.photo.exit')}
           </button>
         </div>
       </div>
@@ -1003,8 +1029,12 @@ function ModernTopBar() {
   const audio = modernCtl.getAudioSettings();
   const muted = audio.muted;
   const weatherState = s.weather;
-  const wMeta = WEATHER_META[weatherState.condition] ?? WEATHER_META.sunny;
-  const seasonLabel = SEASON_LABELS[weatherState.season] ?? 'Kış';
+  const wCond: ModernWeatherCondition = WEATHER_ICONS[weatherState.condition] ? weatherState.condition : 'sunny';
+  const wIcon = WEATHER_ICONS[wCond];
+  const wLabel = weatherText(wCond);
+  const seasonLabel = seasonText(weatherState.season);
+  const windTxt = weatherState.windBonusPct ? t('ui.weather.wind', { pct: fmtSignedPct(weatherState.windBonusPct) }) : '';
+  const heatTxt = weatherState.heatingLoadPct ? t('ui.weather.heating', { pct: fmtPct(weatherState.heatingLoadPct) }) : '';
 
   const dayIcon =
     modernCtl.dayHour < 6 || modernCtl.dayHour >= 20
@@ -1028,17 +1058,21 @@ function ModernTopBar() {
         </span>
         <button
           class="mod-ms-badge"
-          title={nextMs ? `Sonraki: ${nextMs.name} (${fmtNum(nextMs.pop)} nüfus)` : 'Tüm kilometre taşları tamamlandı'}
+          title={
+            nextMs
+              ? t('ui.top.nextMilestone', { name: catText('ms', nextMs.index), pop: nextMs.pop })
+              : t('ui.top.allMilestonesDone')
+          }
           onClick={() => modernCtl.setDrawer('milestones')}
         >
-          {curMs ? `★ ${curMs.name}` : 'Yeni Kurulum'}
+          {curMs ? `★ ${catText('ms', curMs.index)}` : t('ui.top.newSettlement')}
         </button>
       </div>
 
       <div class="mod-tb-metrics">
         <div
           class="mod-metric"
-          title="Nüfus & İstatistikler"
+          title={t('ui.top.popTitle')}
           onClick={() => modernCtl.setDrawer('stats')}
         >
           <span>👥</span>
@@ -1052,7 +1086,7 @@ function ModernTopBar() {
 
         <div
           class="mod-metric"
-          title="Hazine & Bütçe Paneli"
+          title={t('ui.top.moneyTitle')}
           onClick={() => modernCtl.setDrawer('budget')}
         >
           <span class="mod-warn">₵</span>
@@ -1061,7 +1095,7 @@ function ModernTopBar() {
           </span>
           {!s.options.unlimitedMoney && (
             <span class={'mod-metric-sub ' + (s.netMonthly >= 0 ? 'mod-pos' : 'mod-neg')}>
-              {s.netMonthly >= 0 ? `+${fmtNum(s.netMonthly)}` : fmtNum(s.netMonthly)}/ay
+              {t('ui.perMonth', { v: s.netMonthly >= 0 ? `+${fmtNum(s.netMonthly)}` : fmtNum(s.netMonthly) })}
             </span>
           )}
         </div>
@@ -1070,8 +1104,13 @@ function ModernTopBar() {
           class={'mod-metric' + (powerDeficit ? ' alert-critical' : '')}
           title={
             powerDeficit
-              ? `Elektrik açığı!${powerBlackoutDetail(s) ? ' ' + powerBlackoutDetail(s) + '.' : ''} Tıkla: Elektrik Katmanı & Santral sekmesi`
-              : `Elektrik Üretim / Talep: ${Math.round(s.powerProdMW)} / ${Math.round(s.powerUseMW)} MW`
+              ? t('ui.top.powerDeficitTitle', {
+                  detail: powerBlackoutDetail(s) ? ' ' + powerBlackoutDetail(s) + '.' : '',
+                })
+              : t('ui.top.powerTitle', {
+                  prod: String(Math.round(s.powerProdMW)),
+                  use: String(Math.round(s.powerUseMW)),
+                })
           }
           onClick={() => {
             if (!powerDeficit && modernCtl.overlay === 'power' && modernCtl.activeCategory === 'power') {
@@ -1098,8 +1137,8 @@ function ModernTopBar() {
           class={'mod-metric' + (hydroDeficit ? ' alert-critical' : '')}
           title={
             hydroDeficit
-              ? `Su / kanalizasyon açığı! Tıkla: Su Katmanı & Su sekmesi (Su: ${fmtNum(s.waterProdM3)}/${fmtNum(s.waterUseM3)} m³ · Kanalizasyon: ${fmtNum(s.sewageCapM3)}/${fmtNum(s.sewageUseM3)} m³)`
-              : `Su: ${fmtNum(s.waterProdM3)}/${fmtNum(s.waterUseM3)} m³ · Kanalizasyon: ${fmtNum(s.sewageCapM3)}/${fmtNum(s.sewageUseM3)} m³`
+              ? t('ui.top.waterDeficitTitle', { status: waterStatusText(s) })
+              : waterStatusText(s)
           }
           onClick={() => {
             if (!hydroDeficit && modernCtl.overlay === 'water' && modernCtl.activeCategory === 'water') {
@@ -1118,7 +1157,7 @@ function ModernTopBar() {
               (waterPct < 80 ? 'mod-neg' : waterPct < 98 ? 'mod-warn' : 'mod-sky')
             }
           >
-            %{waterPct}
+            {fmtPct(waterPct)}
           </span>
           <span>🚰</span>
           <span
@@ -1127,13 +1166,13 @@ function ModernTopBar() {
               (sewagePct < 80 ? 'mod-neg' : sewagePct < 98 ? 'mod-warn' : 'mod-sky')
             }
           >
-            %{sewagePct}
+            {fmtPct(sewagePct)}
           </span>
         </div>
 
         <div
           class="mod-metric"
-          title="Ortalama Vatandaş Mutluluğu"
+          title={t('ui.top.happinessTitle')}
           onClick={() => modernCtl.setDrawer('feed')}
         >
           <span>{s.happiness >= 70 ? '😊' : s.happiness >= 45 ? '😐' : '😟'}</span>
@@ -1143,7 +1182,7 @@ function ModernTopBar() {
               (s.happiness >= 70 ? 'mod-pos' : s.happiness >= 45 ? 'mod-warn' : 'mod-neg')
             }
           >
-            %{s.happiness}
+            {fmtPct(s.happiness)}
           </span>
         </div>
       </div>
@@ -1153,10 +1192,10 @@ function ModernTopBar() {
       <div class="mod-tb-controls">
         <span class="mod-date-pill">{fmtDate(s.date.y, s.date.m, s.date.d)}</span>
 
-        <div class="mod-seg" role="group" aria-label="Oyun Hızı">
+        <div class="mod-seg" role="group" aria-label={t('ui.top.speed')}>
           <button
             class={s.paused || s.speed === 0 ? 'active' : ''}
-            title="Duraklat (Boşluk)"
+            title={t('ui.top.pause')}
             onClick={() => modernCtl.togglePause()}
           >
             ⏸
@@ -1165,7 +1204,7 @@ function ModernTopBar() {
             <button
               key={sp}
               class={!s.paused && s.speed === sp ? 'active' : ''}
-              title={`${sp}× Hız (${sp})`}
+              title={t('ui.top.speedN', { n: String(sp) })}
               onClick={() => modernCtl.setSpeed(sp)}
             >
               {sp}×
@@ -1177,15 +1216,21 @@ function ModernTopBar() {
         <div class="mod-time-wrap">
           <button
             class={'mod-icon-btn' + (openPop === 'weather' ? ' active' : '')}
-            title={`${seasonLabel} · ${wMeta.label}${weatherState.locked ? ' (Sabit)' : ' (Otomatik)'}${weatherState.windBonusPct ? ` · Rüzgâr ${weatherState.windBonusPct > 0 ? '+' : ''}%${weatherState.windBonusPct}` : ''}${weatherState.heatingLoadPct ? ` · Isıtma +%${weatherState.heatingLoadPct}` : ''}`}
+            title={[
+              `${seasonLabel} · ${wLabel} ${weatherState.locked ? t('ui.weather.locked') : t('ui.weather.auto')}`,
+              windTxt,
+              weatherState.heatingLoadPct ? t('ui.weather.heatingShort', { pct: fmtPct(weatherState.heatingLoadPct) }) : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')}
             onClick={() => togglePop('weather')}
           >
-            {wMeta.icon} <span class="mod-weather-lbl">{seasonLabel}</span>
+            {wIcon} <span class="mod-weather-lbl">{seasonLabel}</span>
           </button>
           {openPop === 'weather' && (
             <div class="mod-time-pop mod-weather-pop">
               <div class="mod-section-label" style={{ marginBottom: 0 }}>
-                Hava & Mevsim ({seasonLabel})
+                {t('ui.weather.popTitle', { season: seasonLabel })}
               </div>
               <div class="mod-time-grid">
                 <button
@@ -1196,7 +1241,7 @@ function ModernTopBar() {
                     setOpenPop('none');
                   }}
                 >
-                  🔄 Otomatik
+                  {t('ui.weather.autoBtn')}
                 </button>
                 {(['sunny', 'cloudy', 'rain', 'fog', 'snow'] as ModernWeatherCondition[]).map((wc) => (
                   <button
@@ -1208,16 +1253,15 @@ function ModernTopBar() {
                       setOpenPop('none');
                     }}
                   >
-                    {WEATHER_META[wc].icon} {WEATHER_META[wc].label}
+                    {WEATHER_ICONS[wc]} {weatherText(wc)}
                   </button>
                 ))}
               </div>
               {(weatherState.windBonusPct !== 0 || weatherState.heatingLoadPct !== 0) && (
                 <div class="mod-setup-hint" style={{ fontSize: '10.5px' }}>
-                  {weatherState.windBonusPct !== 0 &&
-                    `Rüzgâr ${weatherState.windBonusPct > 0 ? '+' : ''}%${weatherState.windBonusPct}`}
+                  {weatherState.windBonusPct !== 0 && windTxt}
                   {weatherState.windBonusPct !== 0 && weatherState.heatingLoadPct !== 0 && ' · '}
-                  {weatherState.heatingLoadPct !== 0 && `Isıtma yükü +%${weatherState.heatingLoadPct}`}
+                  {weatherState.heatingLoadPct !== 0 && heatTxt}
                 </div>
               )}
             </div>
@@ -1228,7 +1272,7 @@ function ModernTopBar() {
         <div class="mod-time-wrap">
           <button
             class={'mod-icon-btn' + (openPop === 'time' ? ' active' : '')}
-            title="Gündüz / Gece Saat Seçici"
+            title={t('ui.time.pickerTitle')}
             onClick={() => togglePop('time')}
           >
             {dayIcon} {fmtHour(modernCtl.dayHour)}
@@ -1236,7 +1280,7 @@ function ModernTopBar() {
           {openPop === 'time' && (
             <div class="mod-time-pop">
               <div class="mod-section-label" style={{ marginBottom: 0 }}>
-                Gündüz / Gece Işığı ({fmtHour(modernCtl.dayHour)})
+                {t('ui.time.popTitle', { time: fmtHour(modernCtl.dayHour) })}
               </div>
               <input
                 type="range"
@@ -1252,11 +1296,11 @@ function ModernTopBar() {
               <div class="mod-time-grid">
                 {(
                   [
-                    ['cycle', '🔄 Döngü'],
-                    ['morning', '🌅 Sabah'],
-                    ['noon', '☀ Öğle'],
-                    ['sunset', '🌇 Akşam'],
-                    ['night', '🌙 Gece'],
+                    ['cycle', t('ui.time.cycle')],
+                    ['morning', t('ui.time.morning')],
+                    ['noon', t('ui.time.noon')],
+                    ['sunset', t('ui.time.sunset')],
+                    ['night', t('ui.time.night')],
                   ] as [ModernDayTimeMode, string][]
                 ).map(([m, lbl]) => (
                   <button
@@ -1274,7 +1318,7 @@ function ModernTopBar() {
 
         <button
           class={'mod-icon-btn' + (modernCtl.followedVehicle ? ' active' : '')}
-          title="Araç Takip Kamerası — Canlı bir aracı takip et"
+          title={t('ui.top.followTitle')}
           onClick={() => modernCtl.followRandomVehicle()}
         >
           🚗
@@ -1282,7 +1326,7 @@ function ModernTopBar() {
 
         <button
           class="mod-icon-btn"
-          title="Fotoğraf Modu (F9)"
+          title={t('ui.top.photoTitle')}
           onClick={() => modernCtl.toggleHudHidden()}
         >
           📷
@@ -1290,7 +1334,7 @@ function ModernTopBar() {
 
         <button
           class="mod-icon-btn"
-          title="Hızlı Kaydet (Ctrl+S)"
+          title={t('ui.top.quickSave')}
           onClick={() => modernCtl.saveCity(false)}
         >
           💾
@@ -1300,7 +1344,7 @@ function ModernTopBar() {
         <div class="mod-time-wrap">
           <button
             class={'mod-icon-btn' + (openPop === 'audio' ? ' active' : '')}
-            title="Çağdaş Kent Ses Peyzajı & Ses Ayarları"
+            title={t('ui.top.settingsTitle')}
             onClick={() => togglePop('audio')}
           >
             {muted ? '🔇' : '🔊'}
@@ -1308,10 +1352,10 @@ function ModernTopBar() {
           {openPop === 'audio' && (
             <div class="mod-time-pop mod-audio-pop">
               <div class="mod-section-label" style={{ marginBottom: 0 }}>
-                Kent Ses Peyzajı & Mikser
+                {t('ui.audio.title')}
               </div>
               <label class="mod-audio-row">
-                <span>Ana Ses</span>
+                <span>{t('ui.audio.master')}</span>
                 <input
                   type="range"
                   min={0}
@@ -1322,10 +1366,10 @@ function ModernTopBar() {
                     modernCtl.setMasterVolume(Number((e.target as HTMLInputElement).value) / 100)
                   }
                 />
-                <strong>%{Math.round(audio.masterVolume * 100)}</strong>
+                <strong>{fmtPct(Math.round(audio.masterVolume * 100))}</strong>
               </label>
               <label class="mod-audio-row">
-                <span>Ortam Sesi</span>
+                <span>{t('ui.audio.ambient')}</span>
                 <input
                   type="range"
                   min={0}
@@ -1336,10 +1380,10 @@ function ModernTopBar() {
                     modernCtl.setAmbientVolume(Number((e.target as HTMLInputElement).value) / 100)
                   }
                 />
-                <strong>%{Math.round(audio.ambientVolume * 100)}</strong>
+                <strong>{fmtPct(Math.round(audio.ambientVolume * 100))}</strong>
               </label>
               <label class="mod-audio-row">
-                <span>Efektler</span>
+                <span>{t('ui.audio.sfx')}</span>
                 <input
                   type="range"
                   min={0}
@@ -1350,7 +1394,7 @@ function ModernTopBar() {
                     modernCtl.setSfxVolume(Number((e.target as HTMLInputElement).value) / 100)
                   }
                 />
-                <strong>%{Math.round(audio.sfxVolume * 100)}</strong>
+                <strong>{fmtPct(Math.round(audio.sfxVolume * 100))}</strong>
               </label>
               <label class="mod-toggle" style={{ marginTop: '2px' }}>
                 <input
@@ -1358,18 +1402,20 @@ function ModernTopBar() {
                   checked={muted}
                   onChange={(e) => modernCtl.setMuted((e.target as HTMLInputElement).checked)}
                 />
-                <span>Sessize Al</span>
+                <span>{t('ui.audio.mute')}</span>
               </label>
+              <div class="mod-section-label mod-lang-label">{t('ui.settings.language')}</div>
+              <LangToggle />
             </div>
           )}
         </div>
 
         <button
           class="mod-icon-btn"
-          title="Kaydet ve Ana Menüye Dön"
+          title={t('ui.top.menuTitle')}
           onClick={() => modernCtl.exitToMenu()}
         >
-          Menü
+          {t('ui.top.menu')}
         </button>
       </div>
     </header>
@@ -1382,9 +1428,11 @@ function ModernTopBar() {
 function powerBlackoutShort(s: { powerBlackout?: ModernPowerBlackout }): string {
   const bo = s.powerBlackout;
   if (!bo || bo.buildings <= 0) return '';
-  const worst = bo.worstTier >= 0 ? POWER_TIER_LABELS[bo.worstTier] : '';
+  const worst = bo.worstTier >= 0 ? powerTierText(bo.worstTier) : '';
   const worstPct = bo.worstTier >= 0 ? bo.tierCutPct[bo.worstTier] : 0;
-  return `${fmtNum(bo.buildings)} bina karanlıkta${worst ? `, en çok ${worst} kesiliyor (%${worstPct})` : ''}`;
+  return worst
+    ? t('ui.blackout.shortWorst', { n: bo.buildings, tier: worst, pct: fmtPct(worstPct) })
+    : t('ui.blackout.short', { n: bo.buildings });
 }
 
 /** Kademe kademe dönüşümlü kesinti dökümü (ipucu metni) */
@@ -1392,12 +1440,33 @@ function powerBlackoutDetail(s: { powerBlackout?: ModernPowerBlackout }): string
   const bo = s.powerBlackout;
   if (!bo || bo.buildings <= 0) return '';
   const parts: string[] = [];
-  for (let t = bo.tierBuildings.length - 1; t >= 0; t--) {
-    if (bo.tierBuildings[t] > 0) {
-      parts.push(`${POWER_TIER_LABELS[t]} %${bo.tierCutPct[t]} (${bo.tierBuildings[t]} bina)`);
+  for (let tier = bo.tierBuildings.length - 1; tier >= 0; tier--) {
+    if (bo.tierBuildings[tier] > 0) {
+      parts.push(
+        t('ui.blackout.tierPart', {
+          tier: powerTierText(tier),
+          pct: fmtPct(bo.tierCutPct[tier]),
+          n: String(bo.tierBuildings[tier]),
+        }),
+      );
     }
   }
-  return `Dönüşümlü kesinti: ${fmtNum(bo.buildings)} bina karanlıkta — ${parts.join(', ')}; kesinti birkaç günde bir bölge değiştirir`;
+  return t('ui.blackout.detail', { n: bo.buildings, parts: parts.join(', ') });
+}
+
+/** Su ve kanalizasyon üretim/talep özeti (üst şerit ipucu). */
+function waterStatusText(s: {
+  waterProdM3: number;
+  waterUseM3: number;
+  sewageCapM3: number;
+  sewageUseM3: number;
+}): string {
+  return t('ui.top.waterTitle', {
+    wp: fmtNum(s.waterProdM3),
+    wu: fmtNum(s.waterUseM3),
+    sp: fmtNum(s.sewageCapM3),
+    su: fmtNum(s.sewageUseM3),
+  });
 }
 
 function ModernUtilityCrisisBanner() {
@@ -1424,18 +1493,27 @@ function ModernUtilityCrisisBanner() {
   let text = '';
   const blackoutShort = powerBlackoutShort(s);
   const blackoutCount = s.powerBlackout?.buildings ?? 0;
+  const prod = String(Math.round(s.powerProdMW));
+  const use = String(Math.round(s.powerUseMW));
   if (showPower && showWater) {
-    text = `⚡ Elektrik (${Math.round(s.powerProdMW)}/${Math.round(s.powerUseMW)} MW${blackoutCount > 0 ? `, ${fmtNum(blackoutCount)} bina dönüşümlü kesintide` : ''}) · ${waterDeficit ? `💧 Su %${waterPct}` : ''}${waterDeficit && sewageDeficit ? ' · ' : ''}${sewageDeficit ? `🚰 Kanalizasyon %${sewagePct}` : ''} açığı — Altyapı kapasitesini artırın`;
+    text = t('ui.crisis.both', {
+      prod,
+      use,
+      blackout: blackoutCount > 0 ? t('ui.crisis.bothBlackout', { n: blackoutCount }) : '',
+      water: waterDeficit ? t('ui.crisis.bothWater', { pct: fmtPct(waterPct) }) : '',
+      sep: waterDeficit && sewageDeficit ? ' · ' : '',
+      sewage: sewageDeficit ? t('ui.crisis.bothSewage', { pct: fmtPct(sewagePct) }) : '',
+    });
   } else if (showPower) {
     text = blackoutShort
-      ? `⚡ Elektrik açığı (${Math.round(s.powerProdMW)}/${Math.round(s.powerUseMW)} MW) · Dönüşümlü kesinti: ${blackoutShort} — Santral ekleyin`
-      : `⚡ Elektrik açığı (${Math.round(s.powerProdMW)}/${Math.round(s.powerUseMW)} MW) — Yeni santral veya rüzgâr türbini ekleyin`;
+      ? t('ui.crisis.powerBlackout', { prod, use, detail: blackoutShort })
+      : t('ui.crisis.power', { prod, use });
   } else if (waterDeficit && sewageDeficit) {
-    text = `💧 Su ve kanalizasyon açığı (Su %${waterPct} · Atık %${sewagePct}) — Pompa, kule veya arıtma ekleyin`;
+    text = t('ui.crisis.waterSewage', { w: fmtPct(waterPct), s: fmtPct(sewagePct) });
   } else if (waterDeficit) {
-    text = `💧 Su açığı (${fmtNum(s.waterProdM3)}/${fmtNum(s.waterUseM3)} m³) — Yeni su pompası veya su kulesi ekleyin`;
+    text = t('ui.crisis.water', { prod: fmtNum(s.waterProdM3), use: fmtNum(s.waterUseM3) });
   } else {
-    text = `🚰 Kanalizasyon açığı (${fmtNum(s.sewageCapM3)}/${fmtNum(s.sewageUseM3)} m³) — Yeni arıtma tesisi ekleyin`;
+    text = t('ui.crisis.sewage', { prod: fmtNum(s.sewageCapM3), use: fmtNum(s.sewageUseM3) });
   }
 
   const primaryKind: 'power' | 'water' = showPower ? 'power' : 'water';
@@ -1461,7 +1539,7 @@ function ModernUtilityCrisisBanner() {
               modernCtl.focusUtilityCrisis('power');
             }}
           >
-            Elektrik Katmanını Aç
+            {t('ui.crisis.openPower')}
           </button>
         )}
         {showWater && (
@@ -1473,13 +1551,13 @@ function ModernUtilityCrisisBanner() {
               modernCtl.focusUtilityCrisis('water');
             }}
           >
-            Su Katmanını Aç
+            {t('ui.crisis.openWater')}
           </button>
         )}
         <button
           type="button"
           class="mod-crisis-close"
-          title="Uyarı şeridini geçici olarak gizle"
+          title={t('ui.crisis.hide')}
           onClick={(e) => {
             e.stopPropagation();
             modernCtl.dismissUtilityCrisisBanner(dismissKind);
@@ -1512,7 +1590,7 @@ function ModernGrowthHint() {
             modernCtl.focusUtilityCrisis(kind);
           }}
         >
-          Kur
+          {t('ui.growth.build')}
         </button>
       )}
     </span>
@@ -1521,17 +1599,17 @@ function ModernGrowthHint() {
   return (
     <div class="mod-crisis-strip mod-growth-hint" role="status">
       <span class="mod-crisis-text">
-        🏗️ İmarlı alanda inşaat başlamıyor. Gerekenler:
+        {t('ui.growth.title')}
       </span>
       <div class="mod-crisis-actions mod-growth-items">
-        {item(true, 'Yol + imar', '')}
-        {item(g.noPower === 0, 'Elektrik', `${fmtNum(g.noPower)} karo`, 'power')}
-        {item(g.noWater === 0, 'Su', `${fmtNum(g.noWater)} karo`, 'water')}
-        {item(sewageCount === 0, 'Kanalizasyon (gelişim için)', '', 'water')}
+        {item(true, t('ui.growth.roadZone'), '')}
+        {item(g.noPower === 0, t('ui.growth.power'), t('ui.growth.tiles', { n: g.noPower }), 'power')}
+        {item(g.noWater === 0, t('ui.growth.water'), t('ui.growth.tiles', { n: g.noWater }), 'water')}
+        {item(sewageCount === 0, t('ui.growth.sewage'), '', 'water')}
         <button
           type="button"
           class="mod-crisis-close"
-          title="İpucunu bir süre gizle"
+          title={t('ui.growth.hide')}
           onClick={(e) => {
             e.stopPropagation();
             growthHintDismissedTick = s.tick;
@@ -1598,21 +1676,21 @@ function ModernTopBannerStack() {
       {showStarterGuide && (
         <div class="mod-starter-guide">
           <span>
-            💡 1) Yol çiz &nbsp; 2) Konut/Ticaret/Sanayi imarla &nbsp; 3) Rüzgâr Türbini + Su Kulesi + Küçük Biyolojik Arıtma kurup boru çek!
+            💡 {t('ui.starter.step1')} &nbsp; {t('ui.starter.step2')} &nbsp; {t('ui.starter.step3')}
           </span>
           <button
             type="button"
             class="mod-starter-close"
-            title="Başlangıç ipucunu gizle"
+            title={t('ui.starter.hide')}
             onClick={() => modernCtl.dismissStarterGuide()}
           >
             ✕
           </button>
         </div>
       )}
-      {modernCtl.toasts.map((t) => (
-        <div key={t.id} class={`mod-toast ${t.tone}`}>
-          {t.text}
+      {modernCtl.toasts.map((toast) => (
+        <div key={toast.id} class={`mod-toast ${toast.tone}`}>
+          {toast.text}
         </div>
       ))}
     </div>
@@ -1625,16 +1703,16 @@ function ModernMilestoneBannerCard() {
   return (
     <div class="mod-ms-banner">
       <div class="mod-ms-banner-top">
-        <span class="mod-ms-banner-kicker">🏆 Yeni Kilometre Taşı · {fmtNum(b.pop)} Nüfus</span>
+        <span class="mod-ms-banner-kicker">{t('ui.msBanner.kicker', { pop: b.pop })}</span>
         <button class="mod-close-btn" onClick={() => modernCtl.dismissMilestoneBanner()}>
           ✕
         </button>
       </div>
-      <div class="mod-ms-banner-title">{b.name}</div>
-      <div class="mod-feed-text">{b.summary}</div>
+      <div class="mod-ms-banner-title">{catText('ms', b.index)}</div>
+      <div class="mod-feed-text">{catText('ms', b.index, 'summary')}</div>
       <div class="mod-ms-banner-rewards">
-        <span class="mod-reward-chip">+{fmtMoney(b.grant)} Hibe</span>
-        <span class="mod-reward-chip">+{b.tileGrants} Harita Karesi Hakkı</span>
+        <span class="mod-reward-chip">{t('ui.msBanner.grant', { money: fmtMoney(b.grant) })}</span>
+        <span class="mod-reward-chip">{t('ui.msBanner.tiles', { n: String(b.tileGrants) })}</span>
       </div>
     </div>
   );
@@ -1669,17 +1747,11 @@ function FinanceHistoryChart() {
       <div class="mod-chart-card">
         <div class="mod-chart-head">
           <span class="mod-section-label" style={{ marginBottom: 0 }}>
-            24 Aylık Gelir / Gider / Net Grafik
+            {t('ui.chart.title24')}
           </span>
-          <div class="mod-chart-legend">
-            <span><i style={{ background: '#3ec49a' }} />Gelir</span>
-            <span><i style={{ background: '#e86a4a' }} />Gider</span>
-            <span><i style={{ background: '#f0b44c' }} />Net</span>
-          </div>
+          <FinanceLegend />
         </div>
-        <div class="mod-setup-hint">
-          En az 2 ay geçince 24 aylık gelir/gider/net eğrisi burada görünür.
-        </div>
+        <div class="mod-setup-hint">{t('ui.chart.empty')}</div>
       </div>
     );
   }
@@ -1716,13 +1788,9 @@ function FinanceHistoryChart() {
     <div class="mod-chart-card">
       <div class="mod-chart-head">
         <span class="mod-section-label" style={{ marginBottom: 0 }}>
-          Son {hist.length} Ay · Bütçe Eğrisi
+          {t('ui.chart.titleN', { n: String(hist.length) })}
         </span>
-        <div class="mod-chart-legend">
-          <span><i style={{ background: '#3ec49a' }} />Gelir</span>
-          <span><i style={{ background: '#e86a4a' }} />Gider</span>
-          <span><i style={{ background: '#f0b44c' }} />Net</span>
-        </div>
+        <FinanceLegend />
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: '98px', display: 'block' }}>
         {/* Sol Y-ekseni dikey çizgisi */}
@@ -1834,7 +1902,7 @@ function FinanceHistoryChart() {
         <circle cx={lastX} cy={yFor(last.net)} r="3.1" fill="#f0b44c" />
       </svg>
       <div class="mod-chart-foot">
-        <span>{last.label}</span>
+        <span>{financePointLabel(last)}</span>
         <span>
           <strong class="mod-pos">+{fmtMoney(last.income)}</strong> ·{' '}
           <strong class="mod-neg">−{fmtMoney(last.expense)}</strong> ·{' '}
@@ -1845,12 +1913,22 @@ function FinanceHistoryChart() {
   );
 }
 
+function FinanceLegend() {
+  return (
+    <div class="mod-chart-legend">
+      <span><i style={{ background: '#3ec49a' }} />{t('ui.chart.income')}</span>
+      <span><i style={{ background: '#e86a4a' }} />{t('ui.chart.expense')}</span>
+      <span><i style={{ background: '#f0b44c' }} />{t('ui.chart.net')}</span>
+    </div>
+  );
+}
+
 function BudgetDrawer() {
   const s = modernCtl.game!.state;
   return (
     <aside class="mod-drawer mod-drawer-wide">
       <div class="mod-card-head">
-        <span class="mod-card-title">₵ Belediye Bütçesi, Vergiler & Krediler</span>
+        <span class="mod-card-title">{t('ui.budget.title')}</span>
         <button class="mod-close-btn" onClick={() => modernCtl.setDrawer('none')}>
           ✕
         </button>
@@ -1858,15 +1936,15 @@ function BudgetDrawer() {
       <div class="mod-drawer-body">
         <div class="mod-budget-summary">
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Aylık Gelir</span>
+            <span class="mod-kpi-label">{t('ui.budget.monthlyIncome')}</span>
             <span class="mod-kpi-val mod-pos">+{fmtMoney(s.lastMonthlyIncome)}</span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Aylık Gider</span>
+            <span class="mod-kpi-label">{t('ui.budget.monthlyExpense')}</span>
             <span class="mod-kpi-val mod-neg">−{fmtMoney(s.lastMonthlyExpense)}</span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Net Bilanço</span>
+            <span class="mod-kpi-label">{t('ui.budget.net')}</span>
             <span class={'mod-kpi-val ' + (s.netMonthly >= 0 ? 'mod-pos' : 'mod-neg')}>
               {fmtSignedMoney(s.netMonthly)}
             </span>
@@ -1876,13 +1954,13 @@ function BudgetDrawer() {
         <FinanceHistoryChart />
 
         <div>
-          <div class="mod-section-label">6 Bölgeli Vergi Oranları (%5 – %20)</div>
+          <div class="mod-section-label">{t('ui.budget.taxRates', { min: fmtPct(5), max: fmtPct(20) })}</div>
           <div class="mod-slider-group">
-            {ZONE_TAX_ROWS.map((row) => {
-              const val = s.zoneTaxes[row.key];
+            {ZONE_TAX_ROWS.map((key) => {
+              const val = s.zoneTaxes[key];
               return (
-                <label key={row.key} class="mod-slider-row">
-                  <span>{row.label}</span>
+                <label key={key} class="mod-slider-row">
+                  <span>{t(`ui.tax.${key}`)}</span>
                   <input
                     type="range"
                     min={5}
@@ -1890,10 +1968,10 @@ function BudgetDrawer() {
                     step={1}
                     value={val}
                     onInput={(e) =>
-                      modernCtl.setZoneTax(row.key, Number((e.target as HTMLInputElement).value))
+                      modernCtl.setZoneTax(key, Number((e.target as HTMLInputElement).value))
                     }
                   />
-                  <strong class={val >= 14 ? 'mod-neg' : val <= 7 ? 'mod-pos' : ''}>%{val}</strong>
+                  <strong class={val >= 14 ? 'mod-neg' : val <= 7 ? 'mod-pos' : ''}>{fmtPct(val)}</strong>
                 </label>
               );
             })}
@@ -1901,13 +1979,13 @@ function BudgetDrawer() {
         </div>
 
         <div>
-          <div class="mod-section-label">9 Hizmet Bütçesi (%50 – %150)</div>
+          <div class="mod-section-label">{t('ui.budget.serviceBudgets', { min: fmtPct(50), max: fmtPct(150) })}</div>
           <div class="mod-slider-group">
-            {BUDGET_ROWS.map((row) => {
-              const val = s.serviceBudgets[row.key];
+            {BUDGET_ROWS.map((key) => {
+              const val = s.serviceBudgets[key];
               return (
-                <label key={row.key} class="mod-slider-row">
-                  <span>{row.label}</span>
+                <label key={key} class="mod-slider-row">
+                  <span>{t(`ui.svcBudget.${key}`)}</span>
                   <input
                     type="range"
                     min={50}
@@ -1915,10 +1993,10 @@ function BudgetDrawer() {
                     step={5}
                     value={val}
                     onInput={(e) =>
-                      modernCtl.setServiceBudget(row.key, Number((e.target as HTMLInputElement).value))
+                      modernCtl.setServiceBudget(key, Number((e.target as HTMLInputElement).value))
                     }
                   />
-                  <strong class={val < 85 ? 'mod-warn' : val > 110 ? 'mod-pos' : ''}>%{val}</strong>
+                  <strong class={val < 85 ? 'mod-warn' : val > 110 ? 'mod-pos' : ''}>{fmtPct(val)}</strong>
                 </label>
               );
             })}
@@ -1926,7 +2004,7 @@ function BudgetDrawer() {
         </div>
 
         <div>
-          <div class="mod-section-label">Belediye Kredileri</div>
+          <div class="mod-section-label">{t('ui.budget.loans')}</div>
           <div class="mod-loan-list">
             {LOAN_LIST.map((def) => {
               const active = s.loans.find((l) => l.id === def.id && l.active);
@@ -1934,19 +2012,23 @@ function BudgetDrawer() {
                 <div key={def.id} class={'mod-loan-card' + (active ? ' active' : '')}>
                   <div class="mod-loan-top">
                     <div>
-                      <div class="mod-loan-name">{def.name}</div>
+                      <div class="mod-loan-name">{catText('loan', def.id)}</div>
                       <div class="mod-loan-sub">
-                        {fmtMoney(def.principal)} · %{def.annualInterestPct} faiz · {def.termMonths} ay
+                        {t('ui.loan.terms', {
+                          principal: fmtMoney(def.principal),
+                          rate: fmtPct(def.annualInterestPct),
+                          months: def.termMonths,
+                        })}
                       </div>
                     </div>
                     {active ? (
                       <button
                         type="button"
                         class="mod-btn-coral mod-loan-btn"
-                        title={`Kalan anapara ${fmtMoney(active.remainingPrincipal)} ödeyerek kapat`}
+                        title={t('ui.loan.repayTitle', { money: fmtMoney(active.remainingPrincipal) })}
                         onClick={() => modernCtl.repayLoan(def.id)}
                       >
-                        Erken Kapat
+                        {t('ui.loan.repay')}
                       </button>
                     ) : (
                       <button
@@ -1954,18 +2036,23 @@ function BudgetDrawer() {
                         class="mod-btn-sage mod-loan-btn"
                         onClick={() => modernCtl.takeLoan(def.id)}
                       >
-                        Kredi Al
+                        {t('ui.loan.take')}
                       </button>
                     )}
                   </div>
                   <div class="mod-loan-meta">
-                    <span>Taksit: <strong>{fmtMoney(def.monthlyPayment)}/ay</strong></span>
+                    <span>
+                      {t('ui.loan.installment')} <strong>{t('ui.perMonth', { v: fmtMoney(def.monthlyPayment) })}</strong>
+                    </span>
                     {active ? (
                       <span class="mod-warn">
-                        Kalan: {fmtMoney(active.remainingPrincipal)} ({active.monthsRemaining} ay)
+                        {t('ui.loan.remaining', {
+                          money: fmtMoney(active.remainingPrincipal),
+                          months: active.monthsRemaining,
+                        })}
                       </span>
                     ) : (
-                      <span class="mod-setup-hint" style={{ fontSize: '10.5px' }}>Kullanılabilir</span>
+                      <span class="mod-setup-hint" style={{ fontSize: '10.5px' }}>{t('ui.loan.available')}</span>
                     )}
                   </div>
                 </div>
@@ -1983,17 +2070,18 @@ function CitizenFeedDrawer() {
   return (
     <aside class="mod-drawer">
       <div class="mod-card-head">
-        <span class="mod-card-title">💬 Kent Nabzı</span>
+        <span class="mod-card-title">{t('ui.feed.title')}</span>
         <button class="mod-close-btn" onClick={() => modernCtl.setDrawer('none')}>
           ✕
         </button>
       </div>
       <div class="mod-drawer-body">
         <div class="mod-setup-hint">
-          Bir mesaja tıklayarak ilgili bölgeye odaklanın; elektrik veya su uyarıları ilgili katmanı da açar.
+          {t('ui.feed.hint')}
         </div>
         <div class="mod-feed-list">
           {feed.map((post) => {
+            // Konu tespiti saklı Türkçe metin üzerinden yapılır (dilden bağımsız); \u0131 = "ı".
             const lower = post.text.toLocaleLowerCase('tr-TR');
             const isPowerHint =
               post.mood !== 'happy' &&
@@ -2002,7 +2090,7 @@ function CitizenFeedDrawer() {
               !isPowerHint &&
               post.mood !== 'happy' &&
               (lower.includes('kanalizasyon') ||
-                lower.includes('arıtma') ||
+                lower.includes('ar\u0131tma') ||
                 lower.includes('musluk') ||
                 lower.includes('boru') ||
                 /\bsu\b|\bsuyu\b|\bsusuz/.test(lower));
@@ -2020,13 +2108,9 @@ function CitizenFeedDrawer() {
                   </div>
                   <span class="mod-feed-date">{fmtDate(post.date.y, post.date.m, post.date.d)}</span>
                 </div>
-                <div class="mod-feed-text">{post.text}</div>
-                {isPowerHint && (
-                  <span class="mod-feed-action-hint power">⚡ Tıkla: Odaklan & Elektrik Katmanını Aç</span>
-                )}
-                {isWaterHint && (
-                  <span class="mod-feed-action-hint water">💧 Tıkla: Odaklan & Su Katmanını Aç</span>
-                )}
+                <div class="mod-feed-text">{postText(post)}</div>
+                {isPowerHint && <span class="mod-feed-action-hint power">{t('ui.feed.powerHint')}</span>}
+                {isWaterHint && <span class="mod-feed-action-hint water">{t('ui.feed.waterHint')}</span>}
               </button>
             );
           })}
@@ -2049,7 +2133,7 @@ function MilestonesDrawer() {
     <aside class="mod-drawer">
       <div class="mod-card-head">
         <span class="mod-card-title">
-          🏆 Kilometre Taşları ({completedCount}/{MODERN_MILESTONES.length})
+          {t('ui.ms.title', { done: String(completedCount), total: String(MODERN_MILESTONES.length) })}
         </span>
         <button class="mod-close-btn" onClick={() => modernCtl.setDrawer('none')}>
           ✕
@@ -2059,19 +2143,24 @@ function MilestonesDrawer() {
         <div class="mod-tile-box">
           <div>
             <div style={{ fontWeight: 700, fontSize: '12px' }}>
-              Açık Harita Kareleri: {openTiles}/{totalTiles} ({s.grid.tileCols}×{s.grid.tileRows})
+              {t('ui.ms.openTiles', {
+                open: String(openTiles),
+                total: String(totalTiles),
+                cols: String(s.grid.tileCols),
+                rows: String(s.grid.tileRows),
+              })}
             </div>
             <div class="mod-setup-hint">
               {s.options.unlockAll || s.options.unlockAllTiles
-                ? 'Sandbox: Sınırsız kare açma'
-                : `Kullanılabilir kare hakkı: ${s.tilePurchaseCredits}`}
+                ? t('ui.ms.sandboxTiles')
+                : t('ui.ms.tileCredits', { n: String(s.tilePurchaseCredits) })}
             </div>
           </div>
           <button
             class={tileBuyActive ? 'mod-btn-coral' : 'mod-btn-sage'}
             onClick={() => modernCtl.toggleTileBuyMode()}
           >
-            {tileBuyActive ? 'Kare Modu Açık' : '🗺 Kare Satın Al'}
+            {tileBuyActive ? t('ui.ms.tileModeOn') : t('ui.ms.buyTile')}
           </button>
         </div>
 
@@ -2089,17 +2178,19 @@ function MilestonesDrawer() {
                 <div class="mod-ms-head">
                   <span>
                     {done ? '✓ ' : `${ms.index + 1}. `}
-                    {ms.name}
+                    {catText('ms', ms.index)}
                   </span>
-                  <span class={done ? 'mod-pos' : 'mod-warn'}>{fmtNum(ms.pop)} nüfus</span>
+                  <span class={done ? 'mod-pos' : 'mod-warn'}>{t('ui.ms.pop', { pop: ms.pop })}</span>
                 </div>
                 <div class="mod-progress-track">
                   <div class="mod-progress-fill" style={{ width: `${pct}%` }} />
                 </div>
-                <div class="mod-feed-text">{ms.summary}</div>
+                <div class="mod-feed-text">{catText('ms', ms.index, 'summary')}</div>
                 <div class="mod-setup-hint">
-                  Hibe: +{fmtMoney(ms.grant)} ·{' '}
-                  {isFinal ? `Tüm ${totalTiles} Harita Karesi Açılır` : `+${ms.tileGrants} Harita Karesi`}
+                  {t('ui.ms.grant', { money: fmtMoney(ms.grant) })} ·{' '}
+                  {isFinal
+                    ? t('ui.ms.allTiles', { n: String(totalTiles) })
+                    : t('ui.ms.tiles', { n: String(ms.tileGrants) })}
                 </div>
               </div>
             );
@@ -2133,7 +2224,7 @@ function StatsDrawer() {
   return (
     <aside class="mod-drawer mod-drawer-wide">
       <div class="mod-card-head">
-        <span class="mod-card-title">📊 Kent İstatistikleri</span>
+        <span class="mod-card-title">{t('ui.stats.title')}</span>
         <button class="mod-close-btn" onClick={() => modernCtl.setDrawer('none')}>
           ✕
         </button>
@@ -2141,33 +2232,33 @@ function StatsDrawer() {
       <div class="mod-drawer-body">
         <div class="mod-insp-grid">
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">İstihdam / İş</span>
+            <span class="mod-kpi-label">{t('ui.stats.employment')}</span>
             <span class="mod-kpi-val">
               {fmtNum(s.employed)} / {fmtNum(s.jobs)}
             </span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">İşsizlik</span>
+            <span class="mod-kpi-label">{t('ui.stats.unemployment')}</span>
             <span class={'mod-kpi-val ' + (edu.unemploymentPct >= 15 ? 'mod-neg' : edu.unemploymentPct >= 8 ? 'mod-warn' : 'mod-pos')}>
-              %{edu.unemploymentPct} ({fmtNum(s.unemployed)})
+              {fmtPct(edu.unemploymentPct)} ({fmtNum(s.unemployed)})
             </span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Eğitim Oranı</span>
-            <span class="mod-kpi-val mod-sky">%{Math.round(s.educationRate)}</span>
+            <span class="mod-kpi-label">{t('ui.stats.educationRate')}</span>
+            <span class="mod-kpi-val mod-sky">{fmtPct(Math.round(s.educationRate))}</span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Ort. Arazi Değeri</span>
+            <span class="mod-kpi-label">{t('ui.stats.landValue')}</span>
             <span class="mod-kpi-val mod-pos">{Math.round(s.landValueAvg)}</span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Çöp Kapasitesi</span>
+            <span class="mod-kpi-label">{t('ui.stats.garbage')}</span>
             <span class={'mod-kpi-val ' + (s.garbageUse > s.garbageCap ? 'mod-neg' : 'mod-pos')}>
               {fmtNum(s.garbageUse)}/{fmtNum(s.garbageCap)}
             </span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Yapı Sayısı · FPS</span>
+            <span class="mod-kpi-label">{t('ui.stats.buildingsFps')}</span>
             <span class="mod-kpi-val">
               {fmtNum(s.buildings.length)} · {modernCtl.fps}
             </span>
@@ -2177,45 +2268,45 @@ function StatsDrawer() {
         <div class="mod-chart-card">
           <div class="mod-chart-head">
             <span class="mod-section-label" style={{ marginBottom: 0 }}>
-              🎓 Eğitim Dağılımı
+              {t('ui.stats.eduTitle')}
             </span>
             <span class="mod-setup-hint" style={{ fontSize: '10.5px' }}>
-              İşsizlik %{edu.unemploymentPct}
+              {t('ui.stats.unemploymentPct', { pct: fmtPct(edu.unemploymentPct) })}
             </span>
           </div>
           <div class="mod-stacked-bar">
             {edu.uneducatedPct > 0 && (
-              <span style={{ width: `${edu.uneducatedPct}%`, background: '#64748b' }} title={`Eğitimsiz %${edu.uneducatedPct}`} />
+              <span style={{ width: `${edu.uneducatedPct}%`, background: '#64748b' }} title={`${t('ui.stats.edu.none')} ${fmtPct(edu.uneducatedPct)}`} />
             )}
             {edu.primaryPct > 0 && (
-              <span style={{ width: `${edu.primaryPct}%`, background: '#3ec49a' }} title={`İlköğretim %${edu.primaryPct}`} />
+              <span style={{ width: `${edu.primaryPct}%`, background: '#3ec49a' }} title={`${t('ui.stats.edu.primary')} ${fmtPct(edu.primaryPct)}`} />
             )}
             {edu.highSchoolPct > 0 && (
-              <span style={{ width: `${edu.highSchoolPct}%`, background: '#4e8df5' }} title={`Lise %${edu.highSchoolPct}`} />
+              <span style={{ width: `${edu.highSchoolPct}%`, background: '#4e8df5' }} title={`${t('ui.stats.edu.high')} ${fmtPct(edu.highSchoolPct)}`} />
             )}
             {edu.universityPct > 0 && (
-              <span style={{ width: `${edu.universityPct}%`, background: '#f0b44c' }} title={`Üniversite %${edu.universityPct}`} />
+              <span style={{ width: `${edu.universityPct}%`, background: '#f0b44c' }} title={`${t('ui.stats.edu.uni')} ${fmtPct(edu.universityPct)}`} />
             )}
           </div>
           <div class="mod-edu-grid">
-            <span><i style={{ background: '#64748b' }} />Eğitimsiz <strong>%{edu.uneducatedPct}</strong></span>
-            <span><i style={{ background: '#3ec49a' }} />İlköğretim <strong>%{edu.primaryPct}</strong></span>
-            <span><i style={{ background: '#4e8df5' }} />Lise <strong>%{edu.highSchoolPct}</strong></span>
-            <span><i style={{ background: '#f0b44c' }} />Üniversite <strong>%{edu.universityPct}</strong></span>
+            <span><i style={{ background: '#64748b' }} />{t('ui.stats.edu.none')} <strong>{fmtPct(edu.uneducatedPct)}</strong></span>
+            <span><i style={{ background: '#3ec49a' }} />{t('ui.stats.edu.primary')} <strong>{fmtPct(edu.primaryPct)}</strong></span>
+            <span><i style={{ background: '#4e8df5' }} />{t('ui.stats.edu.high')} <strong>{fmtPct(edu.highSchoolPct)}</strong></span>
+            <span><i style={{ background: '#f0b44c' }} />{t('ui.stats.edu.uni')} <strong>{fmtPct(edu.universityPct)}</strong></span>
           </div>
           <div class="mod-edu-bonus">
             <div class="mod-edu-bonus-row">
-              <span>🎓 Üniversite Mezuniyeti</span>
-              <strong class="mod-warn">%{edu.universityPct}</strong>
+              <span>{t('ui.stats.eduGrads')}</span>
+              <strong class="mod-warn">{fmtPct(edu.universityPct)}</strong>
             </div>
             <div class="mod-edu-bonus-row">
-              <span>🏢 Ofis / Yüksek Ticaret Verimi</span>
+              <span>{t('ui.stats.eduOffice')}</span>
               <strong class={edu.universityPct > 0 ? 'mod-pos' : ''}>
-                +%{Math.round(Math.min(20, (edu.universityPct / 40) * 20))}
+                +{fmtPct(Math.round(Math.min(20, (edu.universityPct / 40) * 20)))}
               </strong>
             </div>
             <div class="mod-edu-bonus-sub">
-              %40 mezuniyette maks. +%20 vergi geliri ve S4–S5 gelişim hızı bonusu
+              {t('ui.stats.eduBonusNote', { grad: fmtPct(40), bonus: fmtPct(20) })}
             </div>
           </div>
         </div>
@@ -2223,10 +2314,10 @@ function StatsDrawer() {
         <div class="mod-chart-card">
           <div class="mod-chart-head">
             <span class="mod-section-label" style={{ marginBottom: 0 }}>
-              🚦 Trafik & Araç İstatistikleri
+              {t('ui.stats.trafficTitle')}
             </span>
             <strong class={traf.flowPct >= 80 ? 'mod-pos' : traf.flowPct >= 55 ? 'mod-warn' : 'mod-neg'}>
-              Akış %{traf.flowPct}
+              {t('ui.stats.flow', { pct: fmtPct(traf.flowPct) })}
             </strong>
           </div>
           <div class="mod-progress-track">
@@ -2240,16 +2331,16 @@ function StatsDrawer() {
             />
           </div>
           <div class="mod-traffic-grid">
-            <div class="mod-traffic-pill"><span>🚗 Otomobil</span><strong>{fmtNum(traf.activeCars)}</strong></div>
-            <div class="mod-traffic-pill"><span>🚛 Kamyon</span><strong>{fmtNum(traf.activeTrucks)}</strong></div>
-            <div class="mod-traffic-pill"><span>🚌 Toplu Taşıma</span><strong>{fmtNum(traf.activeTransit)}</strong></div>
-            <div class="mod-traffic-pill"><span>🚑 Acil · Yoğun</span><strong>{fmtNum(traf.activeEmergency)} · {fmtNum(traf.congestedTiles)}</strong></div>
+            <div class="mod-traffic-pill"><span>{t('ui.stats.cars')}</span><strong>{fmtNum(traf.activeCars)}</strong></div>
+            <div class="mod-traffic-pill"><span>{t('ui.stats.trucks')}</span><strong>{fmtNum(traf.activeTrucks)}</strong></div>
+            <div class="mod-traffic-pill"><span>{t('ui.stats.transit')}</span><strong>{fmtNum(traf.activeTransit)}</strong></div>
+            <div class="mod-traffic-pill"><span>{t('ui.stats.emergency')}</span><strong>{fmtNum(traf.activeEmergency)} · {fmtNum(traf.congestedTiles)}</strong></div>
           </div>
         </div>
 
         <div class="mod-chart-card">
           <div class="mod-section-label" style={{ marginBottom: 0 }}>
-            Nüfus Büyümesi (Son {hist.length} Ay)
+            {t('ui.stats.popGrowth', { n: String(hist.length) })}
           </div>
           {hist.length >= 2 ? (
             <svg viewBox="0 0 260 66" style={{ width: '100%', height: '66px' }}>
@@ -2265,13 +2356,13 @@ function StatsDrawer() {
               />
             </svg>
           ) : (
-            <div class="mod-setup-hint">Aylık geçmiş 2 ay sonra grafiğe yansır.</div>
+            <div class="mod-setup-hint">{t('ui.stats.popEmpty')}</div>
           )}
         </div>
 
         <div class="mod-chart-card">
           <div class="mod-section-label" style={{ marginBottom: 0 }}>
-            Aylık Net Gelir Eğilimi
+            {t('ui.stats.netTrend')}
           </div>
           {hist.length >= 2 ? (
             <svg viewBox="0 0 260 66" style={{ width: '100%', height: '66px' }}>
@@ -2287,25 +2378,25 @@ function StatsDrawer() {
               />
             </svg>
           ) : (
-            <div class="mod-setup-hint">İlk ay tamamlanınca gelir grafiği oluşur.</div>
+            <div class="mod-setup-hint">{t('ui.stats.netEmpty')}</div>
           )}
         </div>
 
         <div class="mod-chart-card">
           <div class="mod-chart-head">
             <span class="mod-section-label" style={{ marginBottom: 0 }}>
-              ⚡ Afet & Olay Testi (İsteğe Bağlı)
+              {t('ui.stats.disasterTest')}
             </span>
             <span class="mod-setup-hint" style={{ fontSize: '10px' }}>
-              {s.options.disasters ? 'Otomatik: Açık' : 'Otomatik: Kapalı'}
+              {s.options.disasters ? t('ui.stats.autoOn') : t('ui.stats.autoOff')}
             </span>
           </div>
           <div class="mod-disaster-test-row">
             {(
               [
-                ['storm', '⛈ Fırtına'],
-                ['heatwave', '🔥 Sıcak Dalgası'],
-                ['quake', '🌋 Deprem'],
+                ['storm', t('ui.stats.trigger.storm')],
+                ['heatwave', t('ui.stats.trigger.heatwave')],
+                ['quake', t('ui.stats.trigger.quake')],
               ] as [ModernDisasterKind, string][]
             ).map(([dk, lbl]) => (
               <button
@@ -2344,7 +2435,7 @@ function TransitDrawer() {
   return (
     <aside class="mod-drawer mod-drawer-wide">
       <div class="mod-card-head">
-        <span class="mod-card-title">🚌 Toplu Taşıma Hatları</span>
+        <span class="mod-card-title">{t('ui.transit.title')}</span>
         <button class="mod-close-btn" onClick={() => modernCtl.setDrawer('none')}>
           ✕
         </button>
@@ -2352,30 +2443,30 @@ function TransitDrawer() {
       <div class="mod-drawer-body">
         <div class="mod-budget-summary">
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Aylık Yolcu</span>
+            <span class="mod-kpi-label">{t('ui.transit.monthlyRiders')}</span>
             <span class="mod-kpi-val mod-sky">{fmtNum(totalRidership)}</span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Bilet Geliri</span>
+            <span class="mod-kpi-label">{t('ui.transit.ticketRevenue')}</span>
             <span class="mod-kpi-val mod-pos">+{fmtMoney(totalRevenue)}</span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Hat Bakımı</span>
+            <span class="mod-kpi-label">{t('ui.transit.lineUpkeep')}</span>
             <span class="mod-kpi-val mod-neg">−{fmtMoney(totalUpkeep)}</span>
           </div>
         </div>
 
         <div class="mod-transit-transfer-kpis">
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Aktarma Merkezleri</span>
+            <span class="mod-kpi-label">{t('ui.transit.hubs')}</span>
             <span class={'mod-kpi-val ' + (transferHubs.length > 0 ? 'mod-warn' : '')}>
               {transferHubs.length}
             </span>
           </div>
           <div class="mod-kpi-box">
             <div class="mod-kpi-head-row">
-              <span class="mod-kpi-label">Aktarma Yolcusu</span>
-              <span class="mod-kpi-badge">+%35 bonus</span>
+              <span class="mod-kpi-label">{t('ui.transit.transferRiders')}</span>
+              <span class="mod-kpi-badge">{t('ui.transit.bonus', { pct: fmtPct(35) })}</span>
             </div>
             <span class={'mod-kpi-val ' + (transfers.totalRiders > 0 ? 'mod-pos' : '')}>
               {fmtNum(transfers.totalRiders)}
@@ -2385,23 +2476,28 @@ function TransitDrawer() {
 
         {transferHubs.length > 0 && (
           <div class="mod-transfer-hubs">
-            <span class="mod-transfer-hubs-lbl">🔀 Aktarma Odak:</span>
+            <span class="mod-transfer-hubs-lbl">{t('ui.transit.hubFocus')}</span>
             {transferHubs.slice(0, 6).map((hub, idx) => (
               <button
                 key={`${hub.x},${hub.y}`}
                 type="button"
                 class="mod-transfer-chip"
-                title={`(${hub.x}, ${hub.y}) aktarma merkezine odaklan · ${hub.modes} ulaşım modu · ${fmtNum(hub.riders)} aktarma yolcusu`}
+                title={t('ui.transit.hubTitle', {
+                  x: String(hub.x),
+                  y: String(hub.y),
+                  modes: String(hub.modes),
+                  riders: hub.riders,
+                })}
                 onClick={() => modernCtl.focusTransferHub(hub.x, hub.y)}
               >
-                🎯 #{idx + 1} · {hub.modes} mod · {fmtNum(hub.riders)}
+                {t('ui.transit.hubChip', { i: String(idx + 1), modes: String(hub.modes), riders: hub.riders })}
               </button>
             ))}
           </div>
         )}
 
         <div>
-          <div class="mod-section-label">Yeni Hat Çiz (2+ Durak Tıkla)</div>
+          <div class="mod-section-label">{t('ui.transit.newLine')}</div>
           <div class="mod-transit-tool-grid">
             {TRANSIT_LINE_KINDS.map((tk) => {
               const active = isDrawing && modernCtl.tool.transitKind === tk.kind;
@@ -2412,7 +2508,7 @@ function TransitDrawer() {
                   class={'mod-submode-btn' + (active ? ' active' : '')}
                   onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
                 >
-                  {tk.icon} {tk.short}
+                  {tk.icon} {transitKindShort(tk.kind)}
                 </button>
               );
             })}
@@ -2424,17 +2520,16 @@ function TransitDrawer() {
           class={'mod-submode-btn' + (modernCtl.overlay === 'transit' ? ' active' : '')}
           onClick={() => modernCtl.setOverlay(modernCtl.overlay === 'transit' ? 'none' : 'transit')}
         >
-          🗺 Hat Görünümü {modernCtl.overlay === 'transit' ? '(Açık)' : '(Kapalı)'}
+          {modernCtl.overlay === 'transit' ? t('ui.transit.viewOn') : t('ui.transit.viewOff')}
         </button>
 
         {isDrawing && (
           <div class="mod-tile-box" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
             <div style={{ fontSize: '11.5px', fontWeight: 700 }}>
-              Durak seçimi: {modernCtl.transitStops.length} durak eklendi
+              {t('ui.transit.stopsAdded', { n: modernCtl.transitStops.length })}
             </div>
             <div class="mod-setup-hint">
-              {TRANSIT_KIND_REQUIREMENT[modernCtl.tool.transitKind ?? 'bus']} İlk durağa tekrar tıklamak hattı
-              kapatır.
+              {transitKindRequirement(modernCtl.tool.transitKind ?? 'bus')} {t('ui.transit.closeLoop')}
             </div>
             <div class="mod-insp-actions">
               <button
@@ -2443,28 +2538,26 @@ function TransitDrawer() {
                 disabled={modernCtl.transitStops.length < 2}
                 onClick={() => modernCtl.finishTransitLine()}
               >
-                ✓ Hattı Bitir
+                {t('ui.transit.finish')}
               </button>
               <button
                 type="button"
                 disabled={modernCtl.transitStops.length === 0}
                 onClick={() => modernCtl.undoTransitStop()}
               >
-                ↩ Geri Al
+                {t('ui.undo')}
               </button>
               <button type="button" onClick={() => modernCtl.cancelTransitLine()}>
-                ✕ İptal
+                {t('ui.cancel')}
               </button>
             </div>
           </div>
         )}
 
         <div>
-          <div class="mod-section-label">Aktif Hatlar ({lines.length})</div>
+          <div class="mod-section-label">{t('ui.transit.activeLines', { n: String(lines.length) })}</div>
           {lines.length === 0 ? (
-            <div class="mod-setup-hint">
-              Henüz toplu taşıma hattı yok. Yukarıdan bir hat türü seçip haritada 2+ durak tıklayarak kurabilirsiniz.
-            </div>
+            <div class="mod-setup-hint">{t('ui.transit.noLines')}</div>
           ) : (
             <div class="mod-line-list">
               {lines.map((line) => (
@@ -2473,14 +2566,14 @@ function TransitDrawer() {
                     <div class="mod-line-title">
                       <span class="mod-color-dot" style={{ background: line.color }} />
                       <span>
-                        {kindIcons[line.kind]} {line.name}
+                        {kindIcons[line.kind]} {transitLineName(line)}
                       </span>
                     </div>
                     <div class="mod-line-btns">
                       <button
                         type="button"
                         class="mod-mini-btn"
-                        title="Hatta odaklan"
+                        title={t('ui.transit.focusLine')}
                         onClick={() => modernCtl.focusTransitLine(line)}
                       >
                         🎯
@@ -2488,59 +2581,65 @@ function TransitDrawer() {
                       <button
                         type="button"
                         class="mod-mini-btn danger"
-                        title="Hattı sil"
+                        title={t('ui.transit.deleteLine')}
                         onClick={() => modernCtl.deleteTransitLine(line.id)}
                       >
                         🗑
                       </button>
                     </div>
                   </div>
-                  {line.broken && <div class="mod-line-broken">⚠ {line.broken}</div>}
+                  {line.broken && <div class="mod-line-broken">⚠ {transitBrokenText(line)}</div>}
                   <div class="mod-line-stats">
                     <span>
-                      {line.stops.length} durak · {Math.round(line.routeLength ?? 0)} karo güzergâh
+                      {t('ui.transit.lineRoute', {
+                        stops: line.stops.length,
+                        tiles: Math.round(line.routeLength ?? 0),
+                      })}
                     </span>
-                    <span class="mod-sky">{fmtNum(line.monthlyRidership)} yolcu/ay</span>
+                    <span class="mod-sky">{t('ui.transit.ridersPerMonth', { n: fmtNum(line.monthlyRidership) })}</span>
                   </div>
                   <div class="mod-line-stats">
                     <span class="mod-line-veh">
                       <button
                         type="button"
                         class="mod-mini-btn"
-                        title="Araç azalt"
+                        title={t('ui.transit.vehMinus')}
                         disabled={line.vehicleCount <= 1}
                         onClick={() => modernCtl.setTransitLineVehicles(line.id, line.vehicleCount - 1)}
                       >
                         −
                       </button>
-                      <span>{line.vehicleCount} araç</span>
+                      <span>{t('ui.transit.vehicles', { n: line.vehicleCount })}</span>
                       <button
                         type="button"
                         class="mod-mini-btn"
-                        title="Araç ekle"
+                        title={t('ui.transit.vehPlus')}
                         disabled={line.vehicleCount >= 16}
                         onClick={() => modernCtl.setTransitLineVehicles(line.id, line.vehicleCount + 1)}
                       >
                         +
                       </button>
                     </span>
-                    <span title="Aylık yolcu / aylık taşıma kapasitesi">
-                      Doluluk %
-                      {line.capacity && line.capacity > 0
-                        ? Math.min(100, Math.round((line.monthlyRidership / line.capacity) * 100))
-                        : 0}
+                    <span title={t('ui.transit.loadTitle')}>
+                      {t('ui.transit.load', {
+                        pct: fmtPct(
+                          line.capacity && line.capacity > 0
+                            ? Math.min(100, Math.round((line.monthlyRidership / line.capacity) * 100))
+                            : 0,
+                        ),
+                      })}
                     </span>
                   </div>
                   <div class="mod-line-stats">
-                    <span title="Durakların yürüme mesafesindeki sakin ve çalışan sayısı">
-                      🚶 {fmtNum(line.catchment ?? 0)} kişi yürüme mesafesinde
+                    <span title={t('ui.transit.catchmentTitle')}>
+                      {t('ui.transit.catchment', { n: fmtNum(line.catchment ?? 0) })}
                     </span>
                   </div>
                   <div class="mod-line-stats">
-                    <span class="mod-pos">Bilet +{fmtMoney(line.ticketRevenue)}</span>
-                    <span class="mod-neg">Bakım −{fmtMoney(line.upkeep)}</span>
+                    <span class="mod-pos">{t('ui.transit.tickets', { money: fmtMoney(line.ticketRevenue) })}</span>
+                    <span class="mod-neg">{t('ui.transit.upkeep', { money: fmtMoney(line.upkeep) })}</span>
                     <span class={line.ticketRevenue - line.upkeep >= 0 ? 'mod-pos' : 'mod-neg'}>
-                      Net {line.ticketRevenue - line.upkeep >= 0 ? '+' : '−'}
+                      {t('ui.chart.net')} {line.ticketRevenue - line.upkeep >= 0 ? '+' : '−'}
                       {fmtMoney(Math.abs(line.ticketRevenue - line.upkeep))}
                     </span>
                   </div>
@@ -2560,7 +2659,7 @@ function TransitDrawer() {
 function TransitSparkline({ values, color }: { values: number[]; color: string }) {
   const max = Math.max(1, ...values);
   return (
-    <div class="mod-line-spark" title={`Son ${values.length} ay yolcu: ${values.map((v) => fmtNum(v)).join(' · ')}`}>
+    <div class="mod-line-spark" title={t('ui.transit.sparkTitle', { n: String(values.length), list: values.map((v) => fmtNum(v)).join(' · ') })}>
       {values.map((v, i) => (
         <span key={i} style={{ height: `${Math.max(6, Math.round((v / max) * 100))}%`, background: color }} />
       ))}
@@ -2584,7 +2683,7 @@ function DistrictsDrawer() {
   return (
     <aside class="mod-drawer mod-drawer-wide">
       <div class="mod-card-head">
-        <span class="mod-card-title">🏘 Mahalleler & Politikalar</span>
+        <span class="mod-card-title">{t('ui.district.title')}</span>
         <button class="mod-close-btn" onClick={() => modernCtl.setDrawer('none')}>
           ✕
         </button>
@@ -2597,17 +2696,17 @@ function DistrictsDrawer() {
             style={{ flex: 1, fontSize: '11.5px', padding: '6px 8px' }}
             onClick={() => modernCtl.createDistrict()}
           >
-            + Yeni Mahalle
+            {t('ui.district.new')}
           </button>
           <button
             type="button"
             class={'mod-submode-btn' + (paintingId === 0 ? ' active' : '')}
-            title="Haritada boyalı mahalle alanlarını sil"
+            title={t('ui.district.eraserTitle')}
             onClick={() => modernCtl.selectDistrictToPaint(0)}
           >
-            🧹 Silgi
+            {t('ui.district.eraser')}
           </button>
-          <div class="mod-seg" title="Fırça Boyutu">
+          <div class="mod-seg" title={t('ui.brush.size')}>
             {[2, 4, 6].map((sz) => (
               <button
                 key={sz}
@@ -2623,7 +2722,7 @@ function DistrictsDrawer() {
 
         {districts.length === 0 ? (
           <div class="mod-setup-hint">
-            Henüz mahalle tanımlanmadı. <strong>+ Yeni Mahalle</strong> düğmesine tıklayın, haritada sürükleyerek sınırları boyayın, 7 uzmanlaşma ve 10 özgün politikayı etkinleştirin.
+            {t('ui.district.emptyPre')} <strong>{t('ui.district.new')}</strong> {t('ui.district.emptyPost')}
           </div>
         ) : (
           <>
@@ -2633,7 +2732,7 @@ function DistrictsDrawer() {
                 const painting = paintingId === d.id;
                 const specName =
                   d.specialization && d.specialization !== 'none'
-                    ? SPECIALIZATION_CATALOG[d.specialization as ModernActiveSpecialization]?.shortName
+                    ? catText('spec', d.specialization, 'shortName')
                     : null;
                 return (
                   <button
@@ -2654,10 +2753,14 @@ function DistrictsDrawer() {
                           {SPEC_ICONS[d.specialization]} {specName}
                         </span>
                       )}
-                      {painting && <span class="mod-pill ok">🖌 Boyanıyor</span>}
+                      {painting && <span class="mod-pill ok">{t('ui.district.painting')}</span>}
                     </div>
                     <span class="mod-setup-hint" style={{ fontSize: '10.5px' }}>
-                      {d.tileCount} karo · {fmtNum(d.population)} nüf. · {d.policies.length} pol.
+                      {t('ui.district.rowStats', {
+                        tiles: String(d.tileCount),
+                        pop: fmtNum(d.population),
+                        pols: String(d.policies.length),
+                      })}
                     </span>
                   </button>
                 );
@@ -2666,7 +2769,7 @@ function DistrictsDrawer() {
 
             {activeDistrict && (
               <div class="mod-district-editor">
-                <div class="mod-section-label">Seçili Mahalle Düzenle</div>
+                <div class="mod-section-label">{t('ui.district.edit')}</div>
                 <div class="mod-rename-row">
                   <input
                     type="text"
@@ -2684,7 +2787,7 @@ function DistrictsDrawer() {
                     class="mod-submode-btn"
                     onClick={() => modernCtl.renameDistrict(activeDistrict.id, nameInput)}
                   >
-                    Kaydet
+                    {t('ui.save')}
                   </button>
                 </div>
 
@@ -2694,22 +2797,22 @@ function DistrictsDrawer() {
                     class={paintingId === activeDistrict.id ? 'mod-btn-coral' : 'mod-btn-sage'}
                     onClick={() => modernCtl.selectDistrictToPaint(activeDistrict.id)}
                   >
-                    {paintingId === activeDistrict.id ? '🖌 Boyama Aktif' : '🖌 Haritada Boya'}
+                    {paintingId === activeDistrict.id ? t('ui.district.paintActive') : t('ui.district.paint')}
                   </button>
                   <button type="button" onClick={() => modernCtl.focusDistrict(activeDistrict)}>
-                    🎯 Odaklan
+                    {t('ui.focus')}
                   </button>
                   <button
                     type="button"
                     class="mod-btn-danger"
                     onClick={() => modernCtl.deleteDistrict(activeDistrict.id)}
                   >
-                    🗑 Sil
+                    {t('ui.delete')}
                   </button>
                 </div>
 
                 <div class="mod-section-label" style={{ marginTop: '4px' }}>
-                  Mahalle Uzmanlaşması (7 Özgün Alan)
+                  {t('ui.district.specTitle')}
                 </div>
                 <div class="mod-spec-grid">
                   <button
@@ -2718,10 +2821,10 @@ function DistrictsDrawer() {
                       'mod-spec-btn' +
                       ((activeDistrict.specialization ?? 'none') === 'none' ? ' active' : '')
                     }
-                    title="Standart mahalle — özel imar dönüşümü yok."
+                    title={t('ui.district.specNoneTitle')}
                     onClick={() => modernCtl.setDistrictSpecialization(activeDistrict.id, 'none')}
                   >
-                    <span>{SPEC_ICONS.none} Yok</span>
+                    <span>{SPEC_ICONS.none} {t('ui.district.specNone')}</span>
                   </button>
                   {SPECIALIZATION_LIST.map((sp) => {
                     const active = activeDistrict.specialization === sp.id;
@@ -2730,11 +2833,11 @@ function DistrictsDrawer() {
                         key={sp.id}
                         type="button"
                         class={'mod-spec-btn' + (active ? ' active' : '')}
-                        title={`${sp.name}: ${sp.description} (${sp.effectSummary})`}
+                        title={`${catText('spec', sp.id)}: ${catText('spec', sp.id, 'description')} (${catText('spec', sp.id, 'effectSummary')})`}
                         onClick={() => modernCtl.setDistrictSpecialization(activeDistrict.id, sp.id)}
                       >
                         <span>
-                          {SPEC_ICONS[sp.id]} {sp.shortName}
+                          {SPEC_ICONS[sp.id]} {catText('spec', sp.id, 'shortName')}
                         </span>
                       </button>
                     );
@@ -2743,14 +2846,14 @@ function DistrictsDrawer() {
                 {activeDistrict.specialization && activeDistrict.specialization !== 'none' && (
                   <div class="mod-spec-summary">
                     <strong>
-                      {SPECIALIZATION_CATALOG[activeDistrict.specialization as ModernActiveSpecialization]?.name}:
+                      {catText('spec', activeDistrict.specialization)}:
                     </strong>{' '}
-                    {SPECIALIZATION_CATALOG[activeDistrict.specialization as ModernActiveSpecialization]?.effectSummary}
+                    {catText('spec', activeDistrict.specialization, 'effectSummary')}
                   </div>
                 )}
 
                 <div class="mod-section-label" style={{ marginTop: '4px' }}>
-                  Mahalle Politikaları ({activeDistrict.policies.length}/{POLICY_LIST.length})
+                  {t('ui.district.policies', { n: String(activeDistrict.policies.length), total: String(POLICY_LIST.length) })}
                 </div>
                 <div class="mod-policy-list">
                   {POLICY_LIST.map((pol) => {
@@ -2760,18 +2863,18 @@ function DistrictsDrawer() {
                         key={pol.id}
                         type="button"
                         class={'mod-policy-card' + (enabled ? ' active' : '')}
-                        title={pol.description}
+                        title={catText('policy', pol.id, 'description')}
                         onClick={() => modernCtl.toggleDistrictPolicy(activeDistrict.id, pol.id)}
                       >
                         <div class="mod-policy-top">
-                          <span class="mod-policy-name">{pol.name}</span>
+                          <span class="mod-policy-name">{catText('policy', pol.id)}</span>
                           <span class={'mod-policy-switch' + (enabled ? ' on' : '')}>
-                            {enabled ? 'AÇIK' : 'KAPALI'}
+                            {enabled ? t('ui.district.policyOn') : t('ui.district.policyOff')}
                           </span>
                         </div>
                         <div class="mod-policy-meta">
-                          <span class="mod-pos">{pol.effectSummary}</span>
-                          <span class="mod-warn">₵{pol.monthlyCostPerBuilding}/bina</span>
+                          <span class="mod-pos">{catText('policy', pol.id, 'effectSummary')}</span>
+                          <span class="mod-warn">{t('ui.district.policyCost', { v: String(pol.monthlyCostPerBuilding) })}</span>
                         </div>
                       </button>
                     );
@@ -2790,33 +2893,33 @@ function DistrictsDrawer() {
 
 function getBuildingRecommendation(b: ModernBuilding, def: ModernBuildingDef | undefined): string {
   if (b.alerts.includes('no_power')) {
-    return 'Öneri: Elektrik santrali ekleyin veya elektrik direği hattıyla mahalleyi bağlayın.';
+    return t('ui.tip.noPower');
   }
   if (b.alerts.includes('no_water')) {
-    return 'Öneri: Su pompası/kulesi kurun ve yeraltı borusunu bu binanın altına uzatın.';
+    return t('ui.tip.noWater');
   }
   if (b.alerts.includes('no_sewage')) {
-    return 'Öneri: Kanalizasyon deşarjı veya arıtma tesisi ekleyip boru şebekesine bağlayın.';
+    return t('ui.tip.noSewage');
   }
   if (b.alerts.includes('high_pollution')) {
-    return 'Öneri: Sanayi ve kömür santralini konutlardan uzaklaştırın; yakına Kent Parkı ekleyin.';
+    return t('ui.tip.pollution');
   }
   if (b.alerts.includes('high_noise')) {
-    return 'Öneri: Gürültüyü azaltmak için 4 Şeritli Ağaçlı Bulvar veya Kent Parkı kullanın.';
+    return t('ui.tip.noise');
   }
   if (b.alerts.includes('high_tax')) {
-    return 'Öneri: Bütçe çekmecesinden ilgili imar vergisini %9–%11 bandına düşürün.';
+    return t('ui.tip.tax', { lo: fmtPct(9), hi: fmtPct(11) });
   }
   if (b.alerts.includes('garbage')) {
-    return 'Öneri: Yeni bir Çöp ve Geri Dönüşüm Merkezi inşa edin.';
+    return t('ui.tip.garbage');
   }
   if (b.zone !== 'none' && b.level < 5) {
-    return `Öneri: S${b.level + 1} seviyesine yükselmek için yakına park, klinik ve ilkokul ekleyerek arazi değerini artırın.`;
+    return t('ui.tip.levelUp', { lvl: String(b.level + 1) });
   }
   if (def && def.serviceRadius > 0) {
-    return `Bu tesis ${def.serviceRadius} karo yarıçapında kentsel hizmet ve arazi değeri sağlar.`;
+    return t('ui.tip.service', { r: String(def.serviceRadius) });
   }
-  return 'Bina düzenli çalışıyor; çevredeki altyapı ve hizmet dengesi sağlıklı.';
+  return t('ui.tip.ok');
 }
 
 function ModernBuildingInspector() {
@@ -2833,12 +2936,12 @@ function ModernBuildingInspector() {
   const pol = grid.pollution[idx];
   const noi = grid.noise[idx];
 
-  const zoneLabel = b.zone !== 'none' ? ZONE_CATALOG[b.zone].shortName : 'Kamu / Altyapı';
+  const zoneLabel = b.zone !== 'none' ? catText('zone', b.zone, 'shortName') : t('ui.insp.public');
 
   return (
     <aside class="mod-inspector">
       <div class="mod-card-head">
-        <span class="mod-card-title">{def?.name ?? b.defId}</span>
+        <span class="mod-card-title">{def ? catText('bld', def.id) : b.defId}</span>
         <button
           class="mod-close-btn"
           onClick={() => {
@@ -2853,19 +2956,19 @@ function ModernBuildingInspector() {
       <div class="mod-insp-body">
         <div class="mod-insp-badges">
           <span class="mod-pill">{zoneLabel}</span>
-          {b.zone !== 'none' && <span class="mod-pill lvl">S{b.level} / S5</span>}
+          {b.zone !== 'none' && <span class="mod-pill lvl">{t('ui.insp.level', { lvl: String(b.level) })}</span>}
           {b.construction < 1 && (
-            <span class="mod-pill lvl">İnşaat %{Math.round(b.construction * 100)}</span>
+            <span class="mod-pill lvl">{t('ui.insp.construction', { pct: fmtPct(Math.round(b.construction * 100)) })}</span>
           )}
-          <span class={'mod-pill ' + (b.powered ? 'ok' : 'bad')}>⚡ {b.powered ? 'Var' : 'Yok'}</span>
-          <span class={'mod-pill ' + (b.watered ? 'ok' : 'bad')}>💧 {b.watered ? 'Var' : 'Yok'}</span>
-          <span class={'mod-pill ' + (b.sewaged ? 'ok' : 'bad')}>🚰 {b.sewaged ? 'Var' : 'Yok'}</span>
+          <span class={'mod-pill ' + (b.powered ? 'ok' : 'bad')}>⚡ {b.powered ? t('ui.on') : t('ui.off')}</span>
+          <span class={'mod-pill ' + (b.watered ? 'ok' : 'bad')}>💧 {b.watered ? t('ui.on') : t('ui.off')}</span>
+          <span class={'mod-pill ' + (b.sewaged ? 'ok' : 'bad')}>🚰 {b.sewaged ? t('ui.on') : t('ui.off')}</span>
         </div>
 
         <div class="mod-insp-grid">
           {b.maxOccupants > 0 && (
             <div class="mod-kpi-box">
-              <span class="mod-kpi-label">Sakinler</span>
+              <span class="mod-kpi-label">{t('ui.insp.residents')}</span>
               <span class="mod-kpi-val">
                 {b.occupants} / {b.maxOccupants}
               </span>
@@ -2873,25 +2976,25 @@ function ModernBuildingInspector() {
           )}
           {b.maxWorkers > 0 && (
             <div class="mod-kpi-box">
-              <span class="mod-kpi-label">Çalışanlar</span>
+              <span class="mod-kpi-label">{t('ui.insp.workers')}</span>
               <span class="mod-kpi-val">
                 {b.workers} / {b.maxWorkers}
               </span>
             </div>
           )}
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Mutluluk</span>
+            <span class="mod-kpi-label">{t('ui.insp.happiness')}</span>
             <span
               class={
                 'mod-kpi-val ' +
                 (b.happiness >= 70 ? 'mod-pos' : b.happiness >= 45 ? 'mod-warn' : 'mod-neg')
               }
             >
-              %{b.happiness}
+              {fmtPct(b.happiness)}
             </span>
           </div>
           <div class="mod-kpi-box">
-            <span class="mod-kpi-label">Arazi / Kirlilik</span>
+            <span class="mod-kpi-label">{t('ui.insp.landPollution')}</span>
             <span class="mod-kpi-val">
               {landVal} / <span class={pol >= 45 ? 'mod-neg' : ''}>{pol}</span>
             </span>
@@ -2901,8 +3004,8 @@ function ModernBuildingInspector() {
         {b.zone !== 'none' && b.level < 5 && (
           <div>
             <div class="mod-feed-meta" style={{ marginBottom: '3px' }}>
-              <span class="mod-setup-hint">Seviye S{b.level + 1} İlerlemesi</span>
-              <span class="mod-setup-hint">%{Math.round(b.upgradeProgress)}</span>
+              <span class="mod-setup-hint">{t('ui.insp.levelProgress', { lvl: String(b.level + 1) })}</span>
+              <span class="mod-setup-hint">{fmtPct(Math.round(b.upgradeProgress))}</span>
             </div>
             <div class="mod-progress-track">
               <div class="mod-progress-fill" style={{ width: `${Math.min(100, b.upgradeProgress)}%` }} />
@@ -2914,22 +3017,22 @@ function ModernBuildingInspector() {
           <div class="mod-insp-badges">
             {b.alerts.map((al) => (
               <span key={al} class="mod-pill bad">
-                {ALERT_LABELS[al]}
+                {alertText(al)}
               </span>
             ))}
           </div>
         )}
 
         {noi >= 55 && !b.alerts.includes('high_noise') && (
-          <div class="mod-setup-hint">Çevre gürültüsü: {noi} dB</div>
+          <div class="mod-setup-hint">{t('ui.insp.noise', { db: String(noi) })}</div>
         )}
 
         <div class="mod-insp-tip">{getBuildingRecommendation(b, def)}</div>
 
         <div class="mod-insp-actions">
-          <button onClick={() => modernCtl.focusBuilding(b)}>🎯 Odaklan</button>
+          <button onClick={() => modernCtl.focusBuilding(b)}>{t('ui.focus')}</button>
           <button class="mod-btn-danger" onClick={() => modernCtl.demolishSelectedBuilding()}>
-            🗑 Yık
+            {t('ui.insp.demolish')}
           </button>
         </div>
       </div>
@@ -2939,26 +3042,15 @@ function ModernBuildingInspector() {
 
 /* --- YERLEŞİK KAVŞAK DÜZENLEYİCİ (IntersectionCard) --- */
 
-const INTERSECTION_MODES: readonly {
-  mode: ModernIntersectionMode;
-  icon: string;
-  label: string;
-  desc: string;
-}[] = [
-  { mode: 'signal', icon: '🚦', label: 'Trafik Işığı', desc: 'Dengeli fazlı sinyalizasyon' },
-  { mode: 'priority', icon: '🛑', label: 'Ana Yol Önceliği', desc: 'Ana caddeye kesintisiz öncelik' },
-  { mode: 'roundabout', icon: '🔄', label: 'Dönel Kavşak', desc: 'Yüksek akışlı dairesel kavşak' },
+/** Kavşak kontrol modları; ad `ui.inter.<mod>`, açıklama `ui.inter.<mod>.desc`. */
+const INTERSECTION_MODES: readonly { mode: ModernIntersectionMode; icon: string }[] = [
+  { mode: 'signal', icon: '🚦' },
+  { mode: 'priority', icon: '🛑' },
+  { mode: 'roundabout', icon: '🔄' },
 ];
 
-const INTERSECTION_LANE_MODES: readonly {
-  laneMode: ModernIntersectionLaneMode;
-  label: string;
-  desc: string;
-}[] = [
-  { laneMode: 'balanced', label: 'Dengeli', desc: 'Düz ve dönüş şeritleri dengeli' },
-  { laneMode: 'thru_priority', label: 'Düz Öncelik', desc: 'Ana akışta düz geçiş öncelikli' },
-  { laneMode: 'turn_priority', label: 'Dönüş Öncelik', desc: 'Sağ/sol dönüş kuyruklarını azaltır' },
-];
+/** Şerit akış modları; ad `ui.lane.<mod>`, açıklama `ui.lane.<mod>.desc`. */
+const INTERSECTION_LANE_MODES: readonly ModernIntersectionLaneMode[] = ['balanced', 'thru_priority', 'turn_priority'];
 
 function IntersectionCard() {
   const pt = modernCtl.selectedIntersection;
@@ -2979,22 +3071,22 @@ function IntersectionCard() {
   return (
     <aside class="mod-inspector">
       <div class="mod-card-head">
-        <span class="mod-card-title">🚦 Kavşak Düzenleyici</span>
+        <span class="mod-card-title">{t('ui.inter.title')}</span>
         <button class="mod-close-btn" onClick={() => modernCtl.clearSelectedIntersection()}>
           ✕
         </button>
       </div>
       <div class="mod-insp-body">
         <div class="mod-insp-badges">
-          <span class="mod-pill">{neighbors >= 4 ? '4 Yollu Kavşak' : '3 Yollu T-Kavşak'}</span>
-          <span class="mod-pill">Konum ({pt.x}, {pt.y})</span>
+          <span class="mod-pill">{neighbors >= 4 ? t('ui.inter.fourWay') : t('ui.inter.tJunction')}</span>
+          <span class="mod-pill">{t('ui.inter.position', { x: String(pt.x), y: String(pt.y) })}</span>
           <span class={'mod-pill ' + (trafficPct >= 65 ? 'bad' : trafficPct >= 35 ? 'lvl' : 'ok')}>
-            Trafik %{trafficPct}
+            {t('ui.inter.traffic', { pct: fmtPct(trafficPct) })}
           </span>
         </div>
 
         <div class="mod-section-label" style={{ marginBottom: 0 }}>
-          Kavşak Kontrol Modu
+          {t('ui.inter.controlMode')}
         </div>
         <div class="mod-inter-modes">
           {INTERSECTION_MODES.map((item) => {
@@ -3015,37 +3107,37 @@ function IntersectionCard() {
               >
                 <div class="mod-inter-btn-top">
                   <span>
-                    {item.icon} {item.label}
+                    {item.icon} {t(`ui.inter.${item.mode}`)}
                   </span>
                   {showCost && <span class="mod-warn">₵250</span>}
                 </div>
-                <span class="mod-inter-desc">{item.desc}</span>
+                <span class="mod-inter-desc">{t(`ui.inter.${item.mode}.desc`)}</span>
               </button>
             );
           })}
         </div>
 
         <div class="mod-section-label" style={{ marginBottom: 0 }}>
-          Şerit Akış Modu
+          {t('ui.lane.title')}
         </div>
         <div class="mod-lane-grid">
           {INTERSECTION_LANE_MODES.map((lm) => {
-            const active = currentLaneMode === lm.laneMode;
+            const active = currentLaneMode === lm;
             return (
               <button
-                key={lm.laneMode}
+                key={lm}
                 type="button"
                 class={'mod-submode-btn' + (active ? ' active' : '')}
-                title={lm.desc}
+                title={t(`ui.lane.${lm}.desc`)}
                 onClick={() =>
                   modernCtl.setIntersectionConfig(pt.x, pt.y, {
                     mode: cfg.mode,
                     greenSec: cfg.greenSec,
-                    laneMode: lm.laneMode,
+                    laneMode: lm,
                   })
                 }
               >
-                {lm.label}
+                {t(`ui.lane.${lm}`)}
               </button>
             );
           })}
@@ -3055,9 +3147,9 @@ function IntersectionCard() {
           <div class="mod-chart-card">
             <div class="mod-chart-head">
               <span class="mod-section-label" style={{ marginBottom: 0 }}>
-                Yeşil Faz Süresi
+                {t('ui.inter.greenTime')}
               </span>
-              <strong class="mod-pos">{Math.max(15, Math.min(60, cfg.greenSec))} sn</strong>
+              <strong class="mod-pos">{t('ui.inter.seconds', { n: String(Math.max(15, Math.min(60, cfg.greenSec))) })}</strong>
             </div>
             <input
               type="range"
@@ -3074,8 +3166,8 @@ function IntersectionCard() {
               }
             />
             <div class="mod-legend-ends">
-              <span>15 sn (Hızlı)</span>
-              <span>60 sn (Uzun)</span>
+              <span>{t('ui.inter.fast')}</span>
+              <span>{t('ui.inter.long')}</span>
             </div>
           </div>
         )}
@@ -3104,7 +3196,7 @@ function ModernPreviewReadout() {
     >
       {pv?.label && <span>{pv.label}</span>}
       {!pv?.label && isTransitDraw && (
-        <span>Durak seçimi: {modernCtl.transitStops.length} durak</span>
+        <span>{t('ui.transit.stopsShort', { n: modernCtl.transitStops.length })}</span>
       )}
       {pv && pv.cost > 0 && <span class="mod-warn">{fmtMoney(pv.cost)}</span>}
       {pv?.invalidReason && <span>⚠ {pv.invalidReason}</span>}
@@ -3116,7 +3208,7 @@ function ModernPreviewReadout() {
             disabled={modernCtl.transitStops.length < 2}
             onClick={() => modernCtl.finishTransitLine()}
           >
-            ✓ Hattı Bitir
+            {t('ui.transit.finish')}
           </button>
           {modernCtl.transitStops.length > 0 && (
             <>
@@ -3125,14 +3217,14 @@ function ModernPreviewReadout() {
                 class="mod-mini-pill-btn"
                 onClick={() => modernCtl.undoTransitStop()}
               >
-                ↩ Geri Al
+                {t('ui.undo')}
               </button>
               <button
                 type="button"
                 class="mod-mini-pill-btn"
                 onClick={() => modernCtl.cancelTransitLine()}
               >
-                ✕ İptal
+                {t('ui.cancel')}
               </button>
             </>
           )}
@@ -3152,7 +3244,7 @@ function ModernOverlayLegend() {
     return (
       <div class={'mod-legend-chip' + (hasSubtray ? ' with-subtray' : '')}>
         <div class="mod-legend-head">
-          <span>Katman: {meta.label}</span>
+          <span>{t('ui.overlay.layer', { name: overlayLabel(meta.id) })}</span>
           <button
             class="mod-close-btn"
             style={{ width: '20px', height: '20px', fontSize: '11px' }}
@@ -3163,14 +3255,14 @@ function ModernOverlayLegend() {
         </div>
         {lines.length === 0 ? (
           <div class="mod-legend-ends">
-            <span>Henüz hat yok</span>
+            <span>{t('ui.overlay.noLines')}</span>
           </div>
         ) : (
           <div class="mod-transit-legend">
             {lines.slice(0, 6).map((l) => (
               <div key={l.id} class="mod-transit-legend-row">
                 <span class="mod-color-dot" style={{ background: l.broken ? '#e85468' : l.color }} />
-                <span>{l.name}</span>
+                <span>{transitLineName(l)}</span>
                 <span class="mod-sky">{fmtNum(l.monthlyRidership)}</span>
               </div>
             ))}
@@ -3183,7 +3275,7 @@ function ModernOverlayLegend() {
   return (
     <div class={'mod-legend-chip' + (hasSubtray ? ' with-subtray' : '')}>
       <div class="mod-legend-head">
-        <span>Katman: {meta.label}</span>
+        <span>{t('ui.overlay.layer', { name: overlayLabel(meta.id) })}</span>
         <button
           class="mod-close-btn"
           style={{ width: '20px', height: '20px', fontSize: '11px' }}
@@ -3194,8 +3286,8 @@ function ModernOverlayLegend() {
       </div>
       <div class="mod-legend-bar" style={{ background: meta.gradient }} />
       <div class="mod-legend-ends">
-        <span>{meta.low}</span>
-        <span>{meta.high}</span>
+        <span>{t(`ui.overlay.${meta.id}.low`)}</span>
+        <span>{t(`ui.overlay.${meta.id}.high`)}</span>
       </div>
     </div>
   );
@@ -3248,19 +3340,28 @@ const TRANSIT_IDS = [
 type ServiceFilter = 'all' | 'health' | 'safety' | 'education' | 'garbage';
 
 function buildingStatHint(def: ModernBuildingDef): string {
-  if (def.windScaled) return '2–16 MW · Temiz';
-  if (def.powerProdMW > 0 && def.garbageCap > 0) return `${def.powerProdMW} MW · ${fmtNum(def.garbageCap)} atık`;
-  if (def.powerProdMW > 0) return `${def.powerProdMW} MW · ₵${def.upkeep}/ay`;
-  if (def.waterProdM3 > 0) return `${fmtNum(def.waterProdM3)} m³ · ₵${def.upkeep}/ay`;
-  if (def.sewageCapM3 > 0) return `${fmtNum(def.sewageCapM3)} m³ · ₵${def.upkeep}/ay`;
-  if (def.garbageCap > 0) return `${fmtNum(def.garbageCap)} kap · ₵${def.upkeep}/ay`;
-  if (def.crimeReductionPct) return `Suç -%${def.crimeReductionPct} · ₵${def.upkeep}/ay`;
-  if (def.tourismBonus) return `Turizm +${def.tourismBonus} · Değer +${def.landValueBonus}`;
-  if (def.transitTrafficReduction) return `Trafik -%${Math.round(def.transitTrafficReduction * 100)} · ₵${def.upkeep}/ay`;
-  if (def.category === 'park' && def.landValueBonus > 0) return `Değer +${def.landValueBonus} · ₵${def.upkeep}/ay`;
-  if (def.healthCap) return `Kap. ${fmtNum(def.healthCap)} · ₵${def.upkeep}/ay`;
-  if (def.serviceRadius > 0) return `Yarıçap ${def.serviceRadius} · ₵${def.upkeep}/ay`;
-  return `₵${def.upkeep}/ay bakım`;
+  const upkeep = t('ui.perMonth', { v: `₵${def.upkeep}` });
+  if (def.windScaled) return t('ui.hint.wind');
+  if (def.powerProdMW > 0 && def.garbageCap > 0) {
+    return t('ui.hint.wasteToEnergy', { mw: String(def.powerProdMW), cap: fmtNum(def.garbageCap) });
+  }
+  if (def.powerProdMW > 0) return `${def.powerProdMW} MW · ${upkeep}`;
+  if (def.waterProdM3 > 0) return `${fmtNum(def.waterProdM3)} m³ · ${upkeep}`;
+  if (def.sewageCapM3 > 0) return `${fmtNum(def.sewageCapM3)} m³ · ${upkeep}`;
+  if (def.garbageCap > 0) return `${t('ui.hint.garbageCap', { cap: fmtNum(def.garbageCap) })} · ${upkeep}`;
+  if (def.crimeReductionPct) return `${t('ui.hint.crime', { pct: fmtPct(def.crimeReductionPct) })} · ${upkeep}`;
+  if (def.tourismBonus) {
+    return t('ui.hint.tourism', { tour: String(def.tourismBonus), value: String(def.landValueBonus) });
+  }
+  if (def.transitTrafficReduction) {
+    return `${t('ui.hint.traffic', { pct: fmtPct(Math.round(def.transitTrafficReduction * 100)) })} · ${upkeep}`;
+  }
+  if (def.category === 'park' && def.landValueBonus > 0) {
+    return `${t('ui.hint.value', { value: String(def.landValueBonus) })} · ${upkeep}`;
+  }
+  if (def.healthCap) return `${t('ui.hint.healthCap', { cap: fmtNum(def.healthCap) })} · ${upkeep}`;
+  if (def.serviceRadius > 0) return `${t('ui.hint.radius', { r: String(def.serviceRadius) })} · ${upkeep}`;
+  return t('ui.hint.upkeepOnly', { v: String(def.upkeep) });
 }
 
 function ModernSubTray() {
@@ -3270,33 +3371,45 @@ function ModernSubTray() {
   if (!cat || cat === 'bulldoze') return null;
 
   if (cat === 'roads') {
-    const t = modernCtl.tool;
+    const tool = modernCtl.tool;
     const activeSub =
-      t.kind === 'road_upgrade'
+      tool.kind === 'road_upgrade'
         ? 'upgrade'
-        : t.kind === 'road_flip'
+        : tool.kind === 'road_flip'
           ? 'flip'
-          : (t.roadDrawMode ?? modernCtl.roadDrawMode);
+          : (tool.roadDrawMode ?? modernCtl.roadDrawMode);
     const activeLevel = modernCtl.roadLevel;
-    const isRoadTool = t.kind === 'road';
+    const isRoadTool = tool.kind === 'road';
+    const selShort = catText('road', modernCtl.selectedRoadType, 'shortName');
     const selDef = ROAD_CATALOG[modernCtl.selectedRoadType];
     const levelExtra = (lvl: number): number => roadCellBuildCost(selDef.cost, lvl, TERRAIN_GRASS) - selDef.cost;
     const elevExtra = isRoadTool ? levelExtra(activeLevel) : 0;
     const levelTitle = (lvl: number): string => {
       if (lvl === 0) {
-        return (
-          `Zemin yolu — su üstü otomatik köprü (${selDef.shortName}: ₵${roadCellBuildCost(selDef.cost, 1, TERRAIN_WATER)}/karo, bakım ×3), ` +
-          'dik yamaçta otomatik viyadük, kot değişiminde otomatik rampa · PageUp / PageDown'
-        );
+        return t('ui.road.levelGround', {
+          road: selShort,
+          bridge: String(roadCellBuildCost(selDef.cost, 1, TERRAIN_WATER)),
+        });
       }
       if (lvl < 0) {
-        return `Tünel −1 · +₵${levelExtra(-1)}/karo (${selDef.shortName}: ₵${selDef.cost + levelExtra(-1)}/karo) · bakım ×${roadCellUpkeepMult(-1, false)} · yollar ve suyun altından geçer, ağızlar otomatik · PageDown`;
+        return t('ui.road.levelTunnel', {
+          extra: String(levelExtra(-1)),
+          road: selShort,
+          total: String(selDef.cost + levelExtra(-1)),
+          mult: String(roadCellUpkeepMult(-1, false)),
+        });
       }
-      return `Yükseltilmiş +${lvl} · +₵${levelExtra(lvl)}/karo (${selDef.shortName}: ₵${selDef.cost + levelExtra(lvl)}/karo) · bakım ×${roadCellUpkeepMult(lvl, false)} · altındaki yollarla kavşak yapmaz, uçlarda otomatik rampa · PageUp`;
+      return t('ui.road.levelElevated', {
+        lvl: String(lvl),
+        extra: String(levelExtra(lvl)),
+        road: selShort,
+        total: String(selDef.cost + levelExtra(lvl)),
+        mult: String(roadCellUpkeepMult(lvl, false)),
+      });
     };
     const elevPresets: readonly { level: number; label: string }[] = [
-      { level: -1, label: '🚇 Tünel' },
-      { level: 0, label: 'Zemin' },
+      { level: -1, label: t('ui.road.presetTunnel') },
+      { level: 0, label: t('ui.road.presetGround') },
       { level: 1, label: '🌉 +1' },
       { level: 2, label: '+2' },
     ];
@@ -3308,19 +3421,19 @@ function ModernSubTray() {
               class={'mod-submode-btn' + (activeSub === 'straight' ? ' active' : '')}
               onClick={() => modernCtl.setRoadSubMode('straight')}
             >
-              Düz
+              {t('ui.road.straight')}
             </button>
             <button
               class={'mod-submode-btn' + (activeSub === 'curve' ? ' active' : '')}
               onClick={() => modernCtl.setRoadSubMode('curve')}
             >
-              Eğri
+              {t('ui.road.curve')}
             </button>
             <button
               class={'mod-submode-btn' + (activeSub === 'free' ? ' active' : '')}
               onClick={() => modernCtl.setRoadSubMode('free')}
             >
-              Serbest
+              {t('ui.road.free')}
             </button>
           </div>
           <div class="mod-submode-row">
@@ -3328,24 +3441,24 @@ function ModernSubTray() {
               class={'mod-submode-btn' + (activeSub === 'upgrade' ? ' active' : '')}
               onClick={() => modernCtl.setRoadSubMode('upgrade')}
             >
-              ⬆ Yükselt
+              {t('ui.road.upgrade')}
             </button>
             <button
               class={'mod-submode-btn' + (activeSub === 'flip' ? ' active' : '')}
               onClick={() => modernCtl.setRoadSubMode('flip')}
             >
-              ⇄ Yön Çevir
+              {t('ui.road.flip')}
             </button>
           </div>
         </div>
 
-        <div class="mod-submodes mod-elev-modes" role="group" aria-label="Yol Kotu">
-          <span class="mod-elev-label">Kot · PgUp/PgDn</span>
+        <div class="mod-submodes mod-elev-modes" role="group" aria-label={t('ui.road.elevation')}>
+          <span class="mod-elev-label">{t('ui.road.elevationLabel')}</span>
           <div class="mod-submode-row mod-elev-stepper">
             <button
               type="button"
               class="mod-submode-btn mod-elev-btn mod-elev-step"
-              title={`Kotu düşür (PageDown) — ${levelTitle(Math.max(ROAD_LEVEL_MIN, activeLevel - 1))}`}
+              title={t('ui.road.levelDown', { info: levelTitle(Math.max(ROAD_LEVEL_MIN, activeLevel - 1)) })}
               disabled={activeLevel <= ROAD_LEVEL_MIN}
               onClick={() => modernCtl.stepRoadLevel(-1)}
             >
@@ -3360,12 +3473,12 @@ function ModernSubTray() {
               title={levelTitle(activeLevel)}
             >
               {activeLevel > 0 ? `+${activeLevel}` : activeLevel < 0 ? '−1' : '0'}
-              <small>{roadLevelLabel(activeLevel).replace(/ [+−]\d$/, '')}</small>
+              <small>{roadLevelText(activeLevel).replace(/ [+−]\d$/, '')}</small>
             </span>
             <button
               type="button"
               class="mod-submode-btn mod-elev-btn mod-elev-step"
-              title={`Kotu yükselt (PageUp) — ${levelTitle(Math.min(ROAD_LEVEL_MAX, activeLevel + 1))}`}
+              title={t('ui.road.levelUp', { info: levelTitle(Math.min(ROAD_LEVEL_MAX, activeLevel + 1)) })}
               disabled={activeLevel >= ROAD_LEVEL_MAX}
               onClick={() => modernCtl.stepRoadLevel(1)}
             >
@@ -3391,24 +3504,26 @@ function ModernSubTray() {
           {ROAD_LIST.map((r) => {
             const locked = !g.isMilestoneUnlocked(r.unlockMilestone);
             const active =
-              (t.kind === 'road' || t.kind === 'road_upgrade') && modernCtl.selectedRoadType === r.id;
+              (tool.kind === 'road' || tool.kind === 'road_upgrade') && modernCtl.selectedRoadType === r.id;
             const lockPop = locked ? MODERN_MILESTONES[r.unlockMilestone]?.pop : 0;
             return (
               <button
                 key={r.id}
                 type="button"
                 class={'mod-item-card' + (active ? ' active' : '') + (locked ? ' locked' : '')}
-                title={r.description}
+                title={catText('road', r.id, 'description')}
                 onClick={() => modernCtl.selectRoadType(r.id)}
               >
                 <div class="mod-item-thumb">
-                  <img src={modernAssetUrl('ico_road')} alt={r.shortName} />
+                  <img src={modernAssetUrl('ico_road')} alt={catText('road', r.id, 'shortName')} />
                 </div>
                 <div class="mod-item-info">
-                  <span class="mod-item-name">{r.shortName}</span>
-                  <span class="mod-item-meta">₵{r.cost + elevExtra}/karo</span>
+                  <span class="mod-item-name">{catText('road', r.id, 'shortName')}</span>
+                  <span class="mod-item-meta">{t('ui.perTile', { v: String(r.cost + elevExtra) })}</span>
                   <span class="mod-item-sub">
-                    {locked ? `🔒 ${fmtNum(lockPop)} nüf.` : `${r.lanes} şerit · ${r.speed} km/s`}
+                    {locked
+                      ? t('ui.lockedPop', { pop: fmtNum(lockPop) })
+                      : t('ui.road.lanesSpeed', { lanes: String(r.lanes), speed: String(r.speed) })}
                   </span>
                 </div>
               </button>
@@ -3420,8 +3535,8 @@ function ModernSubTray() {
   }
 
   if (cat === 'zones') {
-    const t = modernCtl.tool;
-    const activeMode = t.zoneDrawMode ?? modernCtl.zoneDrawMode;
+    const tool = modernCtl.tool;
+    const activeMode = tool.zoneDrawMode ?? modernCtl.zoneDrawMode;
     return (
       <div class="mod-subtray">
         <div class="mod-submodes">
@@ -3430,19 +3545,19 @@ function ModernSubTray() {
               class={'mod-submode-btn' + (activeMode === 'brush' ? ' active' : '')}
               onClick={() => modernCtl.setZoneSubMode('brush')}
             >
-              Fırça
+              {t('ui.zone.brush')}
             </button>
             <button
               class={'mod-submode-btn' + (activeMode === 'rect' ? ' active' : '')}
               onClick={() => modernCtl.setZoneSubMode('rect')}
             >
-              Dikdörtgen
+              {t('ui.zone.rect')}
             </button>
             <button
               class={'mod-submode-btn' + (activeMode === 'fill' ? ' active' : '')}
               onClick={() => modernCtl.setZoneSubMode('fill')}
             >
-              Doldur
+              {t('ui.zone.fill')}
             </button>
           </div>
         </div>
@@ -3450,24 +3565,24 @@ function ModernSubTray() {
         <div class="mod-item-strip">
           {ZONE_LIST.map((z) => {
             const locked = !g.isMilestoneUnlocked(z.unlockMilestone);
-            const active = t.kind === 'zone' && t.zoneType === z.id;
+            const active = tool.kind === 'zone' && tool.zoneType === z.id;
             const lockPop = locked ? MODERN_MILESTONES[z.unlockMilestone]?.pop : 0;
             return (
               <button
                 key={z.id}
                 type="button"
                 class={'mod-item-card' + (active ? ' active' : '') + (locked ? ' locked' : '')}
-                title={z.description}
+                title={catText('zone', z.id, 'description')}
                 onClick={() => modernCtl.selectZoneType(z.id)}
               >
                 <div class="mod-item-thumb">
                   <span class="mod-zone-swatch" style={{ background: z.color }} />
                 </div>
                 <div class="mod-item-info">
-                  <span class="mod-item-name">{z.shortName}</span>
-                  <span class="mod-item-meta">Ücretsiz</span>
+                  <span class="mod-item-name">{catText('zone', z.id, 'shortName')}</span>
+                  <span class="mod-item-meta">{t('ui.zone.free')}</span>
                   <span class="mod-item-sub">
-                    {locked ? `🔒 ${fmtNum(lockPop)} nüf.` : 'Caddeye ≤4 karo'}
+                    {locked ? t('ui.lockedPop', { pop: fmtNum(lockPop) }) : t('ui.zone.depth')}
                   </span>
                 </div>
               </button>
@@ -3476,15 +3591,15 @@ function ModernSubTray() {
 
           <button
             type="button"
-            class={'mod-item-card' + (t.kind === 'zone' && t.zoneType === 'none' ? ' active' : '')}
-            title="Seçili karolardaki imar boyasını temizler."
+            class={'mod-item-card' + (tool.kind === 'zone' && tool.zoneType === 'none' ? ' active' : '')}
+            title={t('ui.zone.clearTitle')}
             onClick={() => modernCtl.selectZoneType('none')}
           >
             <div class="mod-item-thumb">🧹</div>
             <div class="mod-item-info">
-              <span class="mod-item-name">İmarı Temizle</span>
-              <span class="mod-item-meta">Silgi</span>
-              <span class="mod-item-sub">Bölgeyi kaldır</span>
+              <span class="mod-item-name">{t('ui.zone.clear')}</span>
+              <span class="mod-item-meta">{t('ui.zone.eraser')}</span>
+              <span class="mod-item-sub">{t('ui.zone.remove')}</span>
             </div>
           </button>
         </div>
@@ -3503,16 +3618,16 @@ function ModernSubTray() {
           <button
             type="button"
             class={'mod-item-card' + (modernCtl.tool.kind === 'pipe' ? ' active' : '')}
-            title="Yeraltı temiz su ve kanalizasyon çift boru hattı döşer (Yeraltı görünümünü otomatik açar)."
+            title={t('ui.pipe.title')}
             onClick={() => modernCtl.setTool({ kind: 'pipe' })}
           >
             <div class="mod-item-thumb">
-              <img src={modernAssetUrl('ico_water')} alt="Su Borusu" />
+              <img src={modernAssetUrl('ico_water')} alt={t('ui.pipe.alt')} />
             </div>
             <div class="mod-item-info">
-              <span class="mod-item-name">Su + Atık Borusu</span>
-              <span class="mod-item-meta">₵{PIPE_COST_PER_CELL}/karo</span>
-              <span class="mod-item-sub">Yeraltı şebeke · 4 karo</span>
+              <span class="mod-item-name">{t('ui.pipe.name')}</span>
+              <span class="mod-item-meta">{t('ui.perTile', { v: String(PIPE_COST_PER_CELL) })}</span>
+              <span class="mod-item-sub">{t('ui.pipe.sub')}</span>
             </div>
           </button>
         )}
@@ -3535,21 +3650,21 @@ function ModernSubTray() {
               class={'mod-item-card' + (active ? ' active' : '') + (locked ? ' locked' : '')}
               title={
                 isPylon
-                  ? `${def.description} Direkler araziye dikilir; bina, imar ve su üstüne konmaz — en fazla ${POWER_MAX_WATER_SPAN} karo su açıklığı tel ile geçilir. Yollar boyunca yeraltı sokak kablosu elektriği zaten taşır.`
-                  : def.description
+                  ? `${catText('bld', id, 'description')} ${t('ui.pylon.note', { span: String(POWER_MAX_WATER_SPAN) })}`
+                  : catText('bld', id, 'description')
               }
               onClick={() => modernCtl.selectBuilding(id)}
             >
               <div class="mod-item-thumb">
-                <img src={modernAssetUrl(thumb)} alt={def.name} />
+                <img src={modernAssetUrl(thumb)} alt={catText('bld', id)} />
               </div>
               <div class="mod-item-info">
-                <span class="mod-item-name">{def.name}</span>
+                <span class="mod-item-name">{catText('bld', id)}</span>
                 <span class="mod-item-meta">
-                  {isPylon ? `₵${POWER_LINE_COST_PER_CELL}/direk` : fmtMoney(def.cost)}
+                  {isPylon ? t('ui.pylon.cost', { v: String(POWER_LINE_COST_PER_CELL) }) : fmtMoney(def.cost)}
                 </span>
                 <span class="mod-item-sub">
-                  {locked ? `🔒 ${fmtNum(lockPop)} nüf.` : buildingStatHint(def)}
+                  {locked ? t('ui.lockedPop', { pop: fmtNum(lockPop) }) : buildingStatHint(def)}
                 </span>
               </div>
             </button>
@@ -3577,9 +3692,9 @@ function ModernSubTray() {
           <div class="mod-submode-row">
             {(
               [
-                ['all', 'Tümü'],
-                ['health', 'Sağlık'],
-                ['safety', 'Güvenlik'],
+                ['all', t('ui.svc.all')],
+                ['health', t('ui.svc.health')],
+                ['safety', t('ui.svc.safety')],
               ] as [ServiceFilter, string][]
             ).map(([fk, fl]) => (
               <button
@@ -3595,8 +3710,8 @@ function ModernSubTray() {
           <div class="mod-submode-row">
             {(
               [
-                ['education', 'Eğitim'],
-                ['garbage', 'Atık & Çöp'],
+                ['education', t('ui.svc.education')],
+                ['garbage', t('ui.svc.garbage')],
               ] as [ServiceFilter, string][]
             ).map(([fk, fl]) => (
               <button
@@ -3615,7 +3730,7 @@ function ModernSubTray() {
   }
   if (cat === 'park') return renderBuildingCards(PARK_IDS);
   if (cat === 'transit') {
-    const t = modernCtl.tool;
+    const tool = modernCtl.tool;
     return renderBuildingCards(TRANSIT_IDS, {
       leftModes: (
         <div class="mod-submodes">
@@ -3626,12 +3741,12 @@ function ModernSubTray() {
                 type="button"
                 class={
                   'mod-submode-btn' +
-                  (t.kind === 'transit_line' && t.transitKind === tk.kind ? ' active' : '')
+                  (tool.kind === 'transit_line' && tool.transitKind === tk.kind ? ' active' : '')
                 }
-                title={`${tk.label} çiz — ${TRANSIT_KIND_REQUIREMENT[tk.kind]} (Enter / sağ tık: bitir, Esc: iptal)`}
+                title={t('ui.transit.drawTitle', { kind: transitKindLabel(tk.kind), req: transitKindRequirement(tk.kind) })}
                 onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
               >
-                {tk.icon} {tk.label}
+                {tk.icon} {transitKindLabel(tk.kind)}
               </button>
             ))}
           </div>
@@ -3642,18 +3757,18 @@ function ModernSubTray() {
                 type="button"
                 class={
                   'mod-submode-btn' +
-                  (t.kind === 'transit_line' && t.transitKind === tk.kind ? ' active' : '')
+                  (tool.kind === 'transit_line' && tool.transitKind === tk.kind ? ' active' : '')
                 }
-                title={`${tk.label} çiz — ${TRANSIT_KIND_REQUIREMENT[tk.kind]} (Enter / sağ tık: bitir, Esc: iptal)`}
+                title={t('ui.transit.drawTitle', { kind: transitKindLabel(tk.kind), req: transitKindRequirement(tk.kind) })}
                 onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
               >
-                {tk.icon} {tk.label}
+                {tk.icon} {transitKindLabel(tk.kind)}
               </button>
             ))}
             <button
               type="button"
               class={'mod-submode-btn' + (modernCtl.overlay === 'transit' ? ' active' : '')}
-              title="Toplu taşıma bilgi görünümü: tüm hatlar, duraklar ve araçlar"
+              title={t('ui.transit.overlayTitle')}
               onClick={() => modernCtl.setOverlay(modernCtl.overlay === 'transit' ? 'none' : 'transit')}
             >
               🗺
@@ -3661,7 +3776,7 @@ function ModernSubTray() {
             <button
               type="button"
               class={'mod-submode-btn' + (modernCtl.drawer === 'transit' ? ' active' : '')}
-              title="Aktif toplu taşıma hatlarını yönet"
+              title={t('ui.transit.manageTitle')}
               onClick={() => modernCtl.setDrawer('transit')}
             >
               📋 ({g.state.transitLines.length})
@@ -3672,13 +3787,14 @@ function ModernSubTray() {
     });
   }
   if (cat === 'terraform') {
-    const t = modernCtl.tool;
-    const activeMode = t.kind === 'terraform' ? (t.terraformMode ?? modernCtl.selectedTerraformMode) : modernCtl.selectedTerraformMode;
+    const tool = modernCtl.tool;
+    const activeMode =
+      tool.kind === 'terraform' ? (tool.terraformMode ?? modernCtl.selectedTerraformMode) : modernCtl.selectedTerraformMode;
     return (
       <div class="mod-subtray">
         <div class="mod-submodes">
           <div class="mod-section-label" style={{ marginBottom: '2px', fontSize: '9.5px' }}>
-            Fırça Boyutu
+            {t('ui.brush.size')}
           </div>
           <div class="mod-submode-row">
             {TERRAFORM_BRUSH_SIZES.map((sz) => (
@@ -3693,34 +3809,30 @@ function ModernSubTray() {
             ))}
           </div>
           <div class="mod-section-label" style={{ margin: '4px 0 2px', fontSize: '9.5px' }}>
-            Fırça Gücü
+            {t('ui.brush.strength')}
           </div>
           <div class="mod-submode-row">
-            {([
-              [1, 'Hafif'],
-              [2, 'Orta'],
-              [3, 'Güçlü'],
-            ] as const).map(([st, lbl]) => (
+            {BRUSH_STRENGTHS.map((st) => (
               <button
                 key={st}
                 type="button"
                 class={'mod-submode-btn' + (modernCtl.terraformStrength === st ? ' active' : '')}
                 onClick={() => modernCtl.setTerraformStrength(st)}
               >
-                {lbl}
+                {t(`ui.brush.strength.${st}`)}
               </button>
             ))}
           </div>
           {modernCtl.terraformStrokeCost > 0 && (
             <div class="mod-section-label" style={{ marginTop: '4px', fontSize: '9.5px' }}>
-              Son darbe: ₵{modernCtl.terraformStrokeCost.toLocaleString('tr-TR')} · Ctrl+Z geri al
+              {t('ui.tf.lastStroke', { cost: fmtMoney(modernCtl.terraformStrokeCost) })}
             </div>
           )}
         </div>
 
         <div class="mod-item-strip">
           {TERRAFORM_TOOLS.map((tf) => {
-            const active = t.kind === 'terraform' && activeMode === tf.mode;
+            const active = tool.kind === 'terraform' && activeMode === tf.mode;
             const isHeightTool = tf.mode !== 'trees' && tf.mode !== 'clear_trees';
             const unitCost = TERRAFORM_COST_BY_MODE[tf.mode];
             return (
@@ -3728,16 +3840,18 @@ function ModernSubTray() {
                 key={tf.mode}
                 type="button"
                 class={'mod-item-card' + (active ? ' active' : '')}
-                title={tf.desc}
+                title={tfDesc(tf.mode)}
                 onClick={() => modernCtl.selectTerraformMode(tf.mode)}
               >
                 <div class="mod-item-thumb mod-tf-thumb">{tf.icon}</div>
                 <div class="mod-item-info">
-                  <span class="mod-item-name">{tf.label}</span>
+                  <span class="mod-item-name">{tfLabel(tf.mode)}</span>
                   <span class="mod-item-meta">
-                    {isHeightTool ? `₵${TERRAFORM_COST_PER_UNIT}/birim` : `₵${unitCost}/karo`}
+                    {isHeightTool
+                      ? t('ui.tf.perUnit', { v: String(TERRAFORM_COST_PER_UNIT) })
+                      : t('ui.perTile', { v: String(unitCost) })}
                   </span>
-                  <span class="mod-item-sub">{tf.desc}</span>
+                  <span class="mod-item-sub">{tfDesc(tf.mode)}</span>
                 </div>
               </button>
             );
@@ -3749,21 +3863,21 @@ function ModernSubTray() {
   return null;
 }
 
+/** Alt çubuk kategori sekmeleri; ad `ui.cat.<id>`. */
 const CATEGORY_TABS: readonly {
   id: ModernToolbarCategory;
-  label: string;
   icon: string;
   emoji?: string;
 }[] = [
-  { id: 'roads', label: 'Yollar', icon: 'ico_road' },
-  { id: 'zones', label: 'İmar', icon: 'ico_zone' },
-  { id: 'power', label: 'Elektrik', icon: 'ico_power' },
-  { id: 'water', label: 'Su', icon: 'ico_water' },
-  { id: 'services', label: 'Hizmetler', icon: 'ico_health' },
-  { id: 'park', label: 'Park', icon: 'park_plaza' },
-  { id: 'transit', label: 'Ulaşım', icon: 'ico_transit' },
-  { id: 'terraform', label: 'Arazi', icon: 'park_plaza', emoji: '⛰' },
-  { id: 'bulldoze', label: 'Yıkım', icon: 'ico_bulldoze' },
+  { id: 'roads', icon: 'ico_road' },
+  { id: 'zones', icon: 'ico_zone' },
+  { id: 'power', icon: 'ico_power' },
+  { id: 'water', icon: 'ico_water' },
+  { id: 'services', icon: 'ico_health' },
+  { id: 'park', icon: 'park_plaza' },
+  { id: 'transit', icon: 'ico_transit' },
+  { id: 'terraform', icon: 'park_plaza', emoji: '⛰' },
+  { id: 'bulldoze', icon: 'ico_bulldoze' },
 ];
 
 function ModernBottomDock() {
@@ -3771,10 +3885,10 @@ function ModernBottomDock() {
   const activeOverlayMeta = OVERLAY_LIST.find((o) => o.id === modernCtl.overlay);
 
   const demandCols = [
-    { key: 'res', lbl: 'K', title: `Konut Talebi: %${s.demand.res}`, val: s.demand.res, color: '#3ec49a' },
-    { key: 'com', lbl: 'T', title: `Ticaret Talebi: %${s.demand.com}`, val: s.demand.com, color: '#4e8df5' },
-    { key: 'ind', lbl: 'S', title: `Sanayi Talebi: %${s.demand.ind}`, val: s.demand.ind, color: '#f0b44c' },
-    { key: 'off', lbl: 'O', title: `Ofis Talebi: %${s.demand.office}`, val: s.demand.office, color: '#6dc4e8' },
+    { key: 'res', val: s.demand.res, color: '#3ec49a' },
+    { key: 'com', val: s.demand.com, color: '#4e8df5' },
+    { key: 'ind', val: s.demand.ind, color: '#f0b44c' },
+    { key: 'off', val: s.demand.office, color: '#6dc4e8' },
   ];
 
   return (
@@ -3784,16 +3898,16 @@ function ModernBottomDock() {
       <div class="mod-dock">
         {/* Sol Blok: 4 Talep Çubuğu + Hızlı Araçlar */}
         <div class="mod-dock-left">
-          <div class="mod-demand-bars" title="Konut / Ticaret / Sanayi / Ofis Talebi">
+          <div class="mod-demand-bars" title={t('ui.demand.title')}>
             {demandCols.map((c) => (
-              <div key={c.key} class="mod-dem-col" title={c.title}>
+              <div key={c.key} class="mod-dem-col" title={t(`ui.demand.${c.key}`, { pct: fmtPct(c.val) })}>
                 <div class="mod-dem-track">
                   <div
                     class="mod-dem-fill"
                     style={{ height: `${Math.max(4, c.val)}%`, background: c.color }}
                   />
                 </div>
-                <span class="mod-dem-lbl">{c.lbl}</span>
+                <span class="mod-dem-lbl">{t(`ui.demand.${c.key}.short`)}</span>
               </div>
             ))}
           </div>
@@ -3801,7 +3915,7 @@ function ModernBottomDock() {
           <div class="mod-quick-btns">
             <button
               class={'mod-qbtn' + (modernCtl.tool.kind === 'inspect' ? ' active' : '')}
-              title="İncele / Bina veya Araç Seç (Esc)"
+              title={t('ui.dock.inspect')}
               onClick={() => {
                 modernSound.play('click');
                 modernCtl.activeCategory = null;
@@ -3812,14 +3926,14 @@ function ModernBottomDock() {
             </button>
             <button
               class={'mod-qbtn' + (modernCtl.drawer === 'budget' ? ' active' : '')}
-              title="Bütçe & Vergiler"
+              title={t('ui.dock.budget')}
               onClick={() => modernCtl.setDrawer('budget')}
             >
               ₵
             </button>
             <button
               class={'mod-qbtn' + (modernCtl.drawer === 'feed' ? ' active' : '')}
-              title="Kent Nabzı"
+              title={t('ui.dock.feed')}
               onClick={() => modernCtl.setDrawer('feed')}
             >
               💬
@@ -3827,21 +3941,21 @@ function ModernBottomDock() {
             <button
               class="mod-qbtn"
               disabled={!modernCtl.canUndo()}
-              title="Son İşlemi Geri Al (Ctrl+Z)"
+              title={t('ui.undoTitle')}
               onClick={() => modernCtl.undoLastAction()}
             >
               ↩
             </button>
             <button
               class={'mod-qbtn' + (modernCtl.tool.kind === 'tile_buy' ? ' active' : '')}
-              title="Harita Karesi Satın Al"
+              title={t('ui.dock.buyTile')}
               onClick={() => modernCtl.toggleTileBuyMode()}
             >
               🗺
             </button>
             <button
               class={'mod-qbtn' + (modernCtl.drawer === 'transit' ? ' active' : '')}
-              title="Toplu Taşıma Hatları"
+              title={t('ui.dock.transit')}
               onClick={() => modernCtl.setDrawer('transit')}
             >
               🚌
@@ -3851,14 +3965,14 @@ function ModernBottomDock() {
                 'mod-qbtn' +
                 (modernCtl.drawer === 'districts' || modernCtl.tool.kind === 'district' ? ' active' : '')
               }
-              title="Mahalleler, Uzmanlaşmalar & Politikalar"
+              title={t('ui.dock.districts')}
               onClick={() => modernCtl.setDrawer('districts')}
             >
               🏘
             </button>
             <button
               class={'mod-qbtn' + (modernCtl.drawer === 'stats' ? ' active' : '')}
-              title="Kent İstatistikleri & Olaylar"
+              title={t('ui.dock.stats')}
               onClick={() => modernCtl.setDrawer('stats')}
             >
               📊
@@ -3882,15 +3996,15 @@ function ModernBottomDock() {
                   (cat.id === 'bulldoze' ? ' bulldoze' : '') +
                   (active ? ' active' : '')
                 }
-                title={cat.id === 'bulldoze' ? 'Yıkım Aracı (B)' : cat.label}
+                title={cat.id === 'bulldoze' ? t('ui.cat.bulldozeTitle') : t(`ui.cat.${cat.id}`)}
                 onClick={() => modernCtl.selectCategory(cat.id)}
               >
                 {cat.emoji ? (
                   <span class="mod-cat-emoji">{cat.emoji}</span>
                 ) : (
-                  <img src={modernAssetUrl(cat.icon)} alt={cat.label} />
+                  <img src={modernAssetUrl(cat.icon)} alt={t(`ui.cat.${cat.id}`)} />
                 )}
-                <span>{cat.label}</span>
+                <span>{t(`ui.cat.${cat.id}`)}</span>
               </button>
             );
           })}
@@ -3901,17 +4015,19 @@ function ModernBottomDock() {
           <button
             type="button"
             class={'mod-overlay-btn' + (modernCtl.overlay !== 'none' ? ' active' : '')}
-            title="Bilgi Katmanları"
+            title={t('ui.overlay.menu')}
             onClick={() => modernCtl.toggleOverlayMenu()}
           >
-            <img src={modernAssetUrl('ico_overlay')} alt="Bilgi Katmanları" />
-            <span>{modernCtl.overlay === 'none' ? 'Katmanlar' : activeOverlayMeta?.label}</span>
+            <img src={modernAssetUrl('ico_overlay')} alt={t('ui.overlay.menu')} />
+            <span>
+              {modernCtl.overlay === 'none' || !activeOverlayMeta ? t('ui.overlay.button') : overlayLabel(activeOverlayMeta.id)}
+            </span>
           </button>
 
           {modernCtl.overlayMenuOpen && (
             <div class="mod-overlay-pop">
               <div class="mod-section-label" style={{ marginBottom: 0 }}>
-                Bilgi Katmanları
+                {t('ui.overlay.menu')}
               </div>
               <div class="mod-overlay-grid">
                 {OVERLAY_LIST.map((ov) => (
@@ -3924,7 +4040,7 @@ function ModernBottomDock() {
                       modernCtl.toggleOverlayMenu(false);
                     }}
                   >
-                    {ov.label}
+                    {overlayLabel(ov.id)}
                   </button>
                 ))}
               </div>

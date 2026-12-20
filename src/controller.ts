@@ -10,7 +10,7 @@ export class ShellController {
   /** Tek Pixi uygulaması (src/main.tsx içinde oluşturulur, pencereye göre boyutlanır). */
   app!: Application;
   screen: Screen = 'loading';
-  /** Açılışta oluşan hata (ör. WebGL yok); başlangıç ekranında gösterilir. */
+  /** Açılışta oluşan hata (ör. WebGL yok) — sözlük anahtarı; başlangıç ekranında etkin dilde gösterilir. */
   bootError: string | null = null;
   version = 0;
   private listeners = new Set<() => void>();

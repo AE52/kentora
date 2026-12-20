@@ -1,6 +1,7 @@
 // Kentora — kök arayüz: başlangıç ekranı ile şehir modu arasında geçiş yapar.
 import { useEffect, useState } from 'preact/hooks';
 import { ctl } from '../controller';
+import { getLang, LANGS, onLangChange, setLang, t } from '../modern/i18n/i18n';
 import { modernCtl } from '../modern/modernController';
 import { modernAssetUrl } from '../modern/render/modernAssets';
 import { ModernGame } from '../modern/sim/modernGame';
@@ -9,6 +10,13 @@ import { ModernApp } from '../modern/ui/ModernApp';
 function useShell(): void {
   const [, setTick] = useState(0);
   useEffect(() => ctl.subscribe(() => setTick((v) => v + 1)), []);
+  useEffect(() => onLangChange(() => setTick((v) => v + 1)), []);
+}
+
+/** Sayfa başlığı ve açıklamasını etkin dile göre günceller. */
+export function applyDocumentTexts(): void {
+  document.title = t('shell.docTitle');
+  document.querySelector('meta[name="description"]')?.setAttribute('content', t('shell.metaDescription'));
 }
 
 export function App() {
@@ -17,7 +25,7 @@ export function App() {
     case 'loading':
       return (
         <div class="kt-screen">
-          <div class="kt-loading">Yükleniyor…</div>
+          <div class="kt-loading">{t('shell.loading')}</div>
         </div>
       );
     case 'menu':
@@ -54,10 +62,10 @@ function StartScreen() {
     setError(null);
     try {
       const ok = await modernCtl.loadSavedCity();
-      if (!ok) setError('Kayıtlı şehir okunamadı.');
+      if (!ok) setError('shell.saveUnreadable');
     } catch (err) {
       console.error(err);
-      setError('Kayıtlı şehir yüklenirken bir hata oluştu.');
+      setError('shell.saveLoadError');
     } finally {
       setBusy(false);
     }
@@ -72,6 +80,7 @@ function StartScreen() {
         ))}
       </div>
       <div class="kt-card">
+        <LangSwitch />
         <div class="kt-logo" aria-hidden="true">
           <svg viewBox="0 0 64 64" width="64" height="64">
             <rect x="2" y="2" width="60" height="60" rx="14" fill="#1c2436" stroke="#e86a4a" stroke-width="2.5" />
@@ -82,23 +91,44 @@ function StartScreen() {
           </svg>
         </div>
         <h1 class="kt-title">Kentora</h1>
-        <p class="kt-sub">Kendi şehrini kur</p>
-        {ctl.bootError && <p class="kt-error">{ctl.bootError}</p>}
-        {error && <p class="kt-error">{error}</p>}
+        <p class="kt-sub">{t('shell.tagline')}</p>
+        {ctl.bootError && <p class="kt-error">{t(ctl.bootError)}</p>}
+        {error && <p class="kt-error">{t(error)}</p>}
         <div class="kt-actions">
           <button class="kt-btn kt-btn-primary" disabled={!ready || busy} onClick={() => ctl.openModernSetup()}>
-            Yeni Şehir
+            {t('shell.newCity')}
           </button>
           {hasSave && (
             <button class="kt-btn kt-btn-sage" disabled={!ready || busy} onClick={() => void onContinue()}>
-              {busy ? 'Yükleniyor…' : 'Devam Et'}
+              {busy ? t('shell.loading') : t('shell.continue')}
             </button>
           )}
         </div>
         <p class="kt-note">
-          <span class="kt-dot" /> Çevrimiçi mod yakında
+          <span class="kt-dot" /> {t('shell.onlineSoon')}
         </p>
       </div>
+    </div>
+  );
+}
+
+/** Başlangıç ekranının sağ üst köşesindeki TR / EN dil seçici. */
+function LangSwitch() {
+  const lang = getLang();
+  return (
+    <div class="kt-lang" role="group" aria-label={t('shell.languageLabel')}>
+      {LANGS.map((l) => (
+        <button
+          key={l}
+          type="button"
+          class={'kt-lang-btn' + (l === lang ? ' active' : '')}
+          aria-pressed={l === lang}
+          title={t(`common.lang.${l}`)}
+          onClick={() => setLang(l)}
+        >
+          {t(`common.langShort.${l}`)}
+        </button>
+      ))}
     </div>
   );
 }

@@ -1,6 +1,8 @@
 // Kentora — Saf, deterministik modern şehir simülasyon motoru.
 
 import { Rng } from '../../sim/rng';
+import { catRef } from '../i18n/catalogText';
+import { msg, ref, translate, type TMsg, type TParam, type TParams } from '../i18n/i18n';
 import {
   BUILDING_CATALOG,
   BULLDOZE_COST_PER_ITEM,
@@ -231,13 +233,24 @@ const TRANSIT_LINE_COLORS = [
   '#84cc16',
 ] as const;
 
+// Varsayılan hat adı Türkçe saklanır ("Otobüs Hattı 3"); arayüz simText.transitLineName() ile çevirir.
 const TRANSIT_KIND_LABELS: Record<ModernTransitKind, string> = {
-  bus: 'Otobüs Hattı',
-  tram: 'Tramvay Hattı',
-  metro: 'Metro Hattı',
-  train: 'Banliyö Hattı',
-  ferry: 'Vapur Hattı',
+  bus: translate('tr', 'sim.transit.kindLine.bus'),
+  tram: translate('tr', 'sim.transit.kindLine.tram'),
+  metro: translate('tr', 'sim.transit.kindLine.metro'),
+  train: translate('tr', 'sim.transit.kindLine.train'),
+  ferry: translate('tr', 'sim.transit.kindLine.ferry'),
 };
+
+/** Başarısız eylem sonucu: Türkçe `reason` (eski kayıtlar/testler) + çevrilebilir `reasonMsg`. */
+function fail(key: string, params?: TParams, cost = 0): ModernActionResult {
+  return { ok: false, cost, reason: translate('tr', key, params), reasonMsg: msg(key, params) };
+}
+
+/** Alt modülden gelen (Türkçe gerekçe + mesaj) sonucu eylem sonucuna çevirir. */
+function failFrom(reason: string | undefined, reasonMsg: TMsg | undefined, cost = 0): ModernActionResult {
+  return reasonMsg ? { ok: false, cost, reason, reasonMsg } : { ok: false, cost, reason };
+}
 
 const DISTRICT_DEFAULT_NAMES = [
   'Yalı Mahallesi',
@@ -270,31 +283,26 @@ const scratchDailyDistrictSpecs: Array<ModernDistrictSpecialization> = new Array
 
 const DISASTER_META: Record<
   ModernDisasterKind,
-  { name: string; durationDays: number; radius: number; severity: number; announcement: string }
+  { name: string; durationDays: number; radius: number; severity: number }
 > = {
+  // Ad (Türkçe, durumda saklanır) ve duyuru metni sözlükte: sim.disaster.<tür>.name / .announce
   heatwave: {
-    name: 'Sıcak Hava Dalgası',
+    name: translate('tr', 'sim.disaster.heatwave.name'),
     durationDays: 12,
     radius: 26,
     severity: 2,
-    announcement:
-      'Şehir genelinde şiddetli sıcak hava dalgası etkili oluyor! Su ve soğutma amaçlı elektrik tüketimi yükseldi.',
   },
   storm: {
-    name: 'Şiddetli Fırtına',
+    name: translate('tr', 'sim.disaster.storm.name'),
     durationDays: 8,
     radius: 24,
     severity: 2,
-    announcement:
-      'Kuvvetli fırtına ve sağanak trafiği yavaşlatıyor! İtfaiye ekipleri teyakkuzda, rüzgâr türbinleri tam güçte.',
   },
   quake: {
-    name: 'Deprem',
+    name: translate('tr', 'sim.disaster.quake.name'),
     durationDays: 10,
     radius: 20,
     severity: 3,
-    announcement:
-      'Şehirde hissedilir bir deprem meydana geldi! İtfaiye ve sağlık ekipleri hızla müdahale ediyor.',
   },
 };
 
@@ -387,7 +395,7 @@ export function saveCustomMap(input: ModernCustomMapInput): ModernCustomMapData 
   let record: ModernCustomMapData;
   if ('grid' in input) {
     const g = input.grid;
-    const cleanName = input.name.trim() || 'Özel Harita';
+    const cleanName = input.name.trim() || translate('tr', 'sim.customMap.defaultName');
     record = {
       id: input.id && input.id.trim() ? input.id.trim() : `custom_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
       name: cleanName.slice(0, 40),
@@ -410,7 +418,7 @@ export function saveCustomMap(input: ModernCustomMapInput): ModernCustomMapData 
     record = {
       ...input,
       id: input.id && input.id.trim() ? input.id.trim() : `custom_${Date.now()}`,
-      name: (input.name || 'Özel Harita').trim().slice(0, 40),
+      name: (input.name || translate('tr', 'sim.customMap.defaultName')).trim().slice(0, 40),
       createdAt: input.createdAt ?? Date.now(),
       w: input.w || MODERN_GRID_SIZE,
       h: input.h || MODERN_GRID_SIZE,
@@ -695,10 +703,7 @@ export class ModernGame {
     const game = new ModernGame(state);
     recomputeAllNetworks(state);
     recomputeCityFields(state);
-    game.pushCitizenPost(
-      `${initialCityName} yeni yerleşim planı onaylandı! İlk caddeleri, elektriği ve suyu kurmaya hazırız.`,
-      'happy',
-    );
+    game.pushCitizenPost('sim.news.cityFounded', { city: initialCityName }, 'happy');
     state.rngState = game.rng.state;
     return game;
   }
@@ -756,7 +761,7 @@ export class ModernGame {
   undoLastAction(): ModernActionResult {
     const entry = this.undoStack.pop();
     if (!entry) {
-      return { ok: false, cost: 0, reason: 'Geri alınacak işlem bulunmuyor.' };
+      return fail('sim.err.undoEmpty');
     }
 
     const { grid } = this.state;
@@ -883,7 +888,8 @@ export class ModernGame {
     this.zonedCells = list;
   }
 
-  private pushCitizenPost(text: string, mood: ModernMood, throttleKey?: string): void {
+  /** Şehir akışına gönderi ekler: `text` Türkçe saklanır, `msg` arayüzde etkin dile çevrilir. */
+  private pushCitizenPost(key: string, params: TParams | undefined, mood: ModernMood, throttleKey?: string): void {
     const dayNum = this.state.tick;
     if (throttleKey) {
       const prev = this.state.lastAlertFeedDay[throttleKey];
@@ -896,7 +902,8 @@ export class ModernGame {
       date: { ...this.state.date },
       author: profile.author,
       handle: profile.handle,
-      text,
+      text: translate('tr', key, params),
+      msg: msg(key, params),
       mood,
     });
     if (this.state.citizenFeed.length > 50) {
@@ -1000,18 +1007,18 @@ export class ModernGame {
   ): ModernActionResult {
     const def = ROAD_CATALOG[roadType];
     if (!def) {
-      return { ok: false, cost: 0, reason: 'Geçersiz yol türü seçildi.' };
+      return fail('sim.err.road.invalidType');
     }
     if (!this.isMilestoneUnlocked(def.unlockMilestone)) {
       const ms = MODERN_MILESTONES[def.unlockMilestone];
-      return {
-        ok: false,
-        cost: 0,
-        reason: `${def.name} için ${ms.pop.toLocaleString('tr-TR')} nüfus (${ms.name}) gereklidir.`,
-      };
+      return fail(
+        'sim.err.needPop',
+        { name: catRef('road', roadType), pop: ms.pop, ms: catRef('ms', ms.index) },
+        0,
+      );
     }
     if (cells.length === 0) {
-      return { ok: false, cost: 0, reason: 'Yol çizmek için en az bir karo seçilmelidir.' };
+      return fail('sim.err.road.noCells');
     }
 
     const { grid } = this.state;
@@ -1020,29 +1027,29 @@ export class ModernGame {
 
     const plan = this.planRoadCells(cells, roadType, elev ?? curve?.elev ?? 0);
     if (!plan.ok) {
-      return { ok: false, cost: plan.cost, reason: plan.reason };
+      return failFrom(plan.reason, plan.reasonMsg, plan.cost);
     }
     const work = plan.cells.filter((c) => !c.skip);
     let totalCost = plan.cost;
 
     if (work.length === 0) {
       if (plan.lockedHits > 0) {
-        return { ok: false, cost: 0, reason: 'Seçili alan kilitli harita karesi içinde kalıyor.' };
+        return fail('sim.err.road.locked');
       }
       if (plan.buildingHits > 0) {
-        return { ok: false, cost: 0, reason: 'Mevcut binaların üzerine yol çizilemez; önce yıkmalısınız.' };
+        return fail('sim.err.road.onBuildings');
       }
-      return { ok: false, cost: 0, reason: 'Yol inşa edilebilecek uygun yeni karo bulunamadı.' };
+      return fail('sim.err.road.noNewCells');
     }
 
     // Yüzey yolları araziyi takip eder: en büyük eğim aşılırsa güzergâh otomatik tesviye edilir (kazı/dolgu ücretli)
     const grade = this.planRoadGradeForPlan(plan.cells);
     if (grade && !grade.ok) {
-      return {
-        ok: false,
-        cost: totalCost,
-        reason: `Yol eğimi çok dik: güzergâh ${grade.maxCut} birim kazı/dolgu gerektiriyor (en fazla ${ROAD_MAX_GRADE_CUT}). Arazi araçlarıyla (Eğim/Yumuşat) yamacı yumuşatın ya da viyadük/tünel kullanın.`,
-      };
+      return fail(
+        'sim.err.road.gradeTooSteep',
+        { cut: String(grade.maxCut), max: String(ROAD_MAX_GRADE_CUT) },
+        totalCost,
+      );
     }
     const gradeHeights = new Map<number, number>();
     if (grade) {
@@ -1051,11 +1058,7 @@ export class ModernGame {
     }
 
     if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
-      return {
-        ok: false,
-        cost: totalCost,
-        reason: `Yeterli bütçe yok (Gerekli: ${totalCost.toLocaleString('tr-TR')} ₵, Mevcut: ${this.state.money.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.have', { cost: totalCost, money: this.state.money }, totalCost);
     }
 
     // Tek yönlü yol yönü: açıkça verilmediyse ilk ve son noktadan çıkar
@@ -1169,15 +1172,15 @@ export class ModernGame {
   ): ModernActionResult {
     const targetDef = ROAD_CATALOG[roadType];
     if (!targetDef) {
-      return { ok: false, cost: 0, reason: 'Geçersiz hedef yol türü.' };
+      return fail('sim.err.road.invalidTarget');
     }
     if (!this.isMilestoneUnlocked(targetDef.unlockMilestone)) {
       const ms = MODERN_MILESTONES[targetDef.unlockMilestone];
-      return {
-        ok: false,
-        cost: 0,
-        reason: `${targetDef.name} için ${ms.pop.toLocaleString('tr-TR')} nüfus (${ms.name}) gereklidir.`,
-      };
+      return fail(
+        'sim.err.needPop',
+        { name: catRef('road', roadType), pop: ms.pop, ms: catRef('ms', ms.index) },
+        0,
+      );
     }
 
     const { grid } = this.state;
@@ -1204,15 +1207,11 @@ export class ModernGame {
     }
 
     if (toUpgrade.length === 0) {
-      return { ok: false, cost: 0, reason: 'Yükseltilebilecek mevcut yol karosu bulunamadı.' };
+      return fail('sim.err.road.noUpgradeable');
     }
 
     if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
-      return {
-        ok: false,
-        cost: totalCost,
-        reason: `Yol yükseltmesi için yeterli bütçe yok (Gerekli: ${totalCost.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.roadUpgrade', { cost: totalCost }, totalCost);
     }
 
     this.spend(totalCost);
@@ -1257,11 +1256,7 @@ export class ModernGame {
     }
 
     if (flipped === 0) {
-      return {
-        ok: false,
-        cost: 0,
-        reason: 'Yön çevirmek için tek yönlü bir cadde veya otoyol rampası seçmelisiniz.',
-      };
+      return fail('sim.err.road.flipNeedsOneWay');
     }
 
     for (let i = 0; i < this.state.curves.length; i++) {
@@ -1282,11 +1277,7 @@ export class ModernGame {
       const zdef = ZONE_CATALOG[zone];
       if (!this.isMilestoneUnlocked(zdef.unlockMilestone)) {
         const ms = MODERN_MILESTONES[zdef.unlockMilestone];
-        return {
-          ok: false,
-          cost: 0,
-          reason: `${zdef.name} için ${ms.pop.toLocaleString('tr-TR')} nüfus (${ms.name}) gereklidir.`,
-        };
+        return fail('sim.err.needPop', { name: catRef('zone', zone), pop: ms.pop, ms: catRef('ms', ms.index) });
       }
     }
 
@@ -1407,18 +1398,18 @@ export class ModernGame {
 
     if (painted === 0 && redevQueued === 0) {
       if (lockedHits > 0) {
-        return { ok: false, cost: 0, reason: 'Kilitli harita karesine imar uygulanamaz.' };
+        return fail('sim.err.zone.locked');
       }
       if (highwayOnlyHits > 0) {
-        return { ok: false, cost: 0, reason: 'Otoyol kenarına doğrudan imar yapılamaz; önce cadde bağlayın.' };
+        return fail('sim.err.zone.highwayOnly');
       }
       if (noRoadHits > 0) {
-        return { ok: false, cost: 0, reason: 'İmar yalnızca caddeye ≤4 karo mesafedeki uygun arsalara uygulanabilir.' };
+        return fail('sim.err.zone.noRoad');
       }
       if (waterHits > 0) {
-        return { ok: false, cost: 0, reason: 'Su alanlarına imar yapılamaz.' };
+        return fail('sim.err.zone.water');
       }
-      return { ok: false, cost: 0, reason: 'Seçili alanda imar değiştirilecek uygun karo yok.' };
+      return fail('sim.err.zone.nothing');
     }
 
     if (undoCells.length > 0 || removedBuildings.length > 0) {
@@ -1438,29 +1429,21 @@ export class ModernGame {
   canPlaceBuilding(defId: string, x: number, y: number): ModernActionResult {
     const def = BUILDING_CATALOG[defId];
     if (!def) {
-      return { ok: false, cost: 0, reason: 'Bilinmeyen yapı tanımı.' };
+      return fail('sim.err.bld.unknown');
     }
     if (def.category === 'zone') {
-      return {
-        ok: false,
-        cost: 0,
-        reason: 'İmar binaları doğrudan yerleştirilemez; bölge boyayarak kendiliğinden gelişir.',
-      };
+      return fail('sim.err.bld.zoneDirect');
     }
     if (defId === 'power_pylon') {
-      return {
-        ok: false,
-        cost: 0,
-        reason: 'Elektrik direği hattı için elektrik hattı aracını (placePowerLine) kullanın.',
-      };
+      return fail('sim.err.bld.pylonTool');
     }
     if (!this.isMilestoneUnlocked(def.unlockMilestone)) {
       const ms = MODERN_MILESTONES[def.unlockMilestone];
-      return {
-        ok: false,
-        cost: def.cost,
-        reason: `${def.name} için ${ms.pop.toLocaleString('tr-TR')} nüfus (${ms.name}) gereklidir.`,
-      };
+      return fail(
+        'sim.err.needPop',
+        { name: catRef('bld', def.id), pop: ms.pop, ms: catRef('ms', ms.index) },
+        def.cost,
+      );
     }
 
     const { grid } = this.state;
@@ -1474,39 +1457,35 @@ export class ModernGame {
         const cx = x + dx;
         const cy = y + dy;
         if (!this.isCellInBounds(cx, cy)) {
-          return { ok: false, cost: def.cost, reason: 'Yapı harita sınırları dışına taşıyor.' };
+          return fail('sim.err.bld.outOfBounds', undefined, def.cost);
         }
         if (!this.isCellUnlocked(cx, cy)) {
-          return { ok: false, cost: def.cost, reason: 'Kilitli harita karesine yapı yerleştirilemez.' };
+          return fail('sim.err.bld.locked', undefined, def.cost);
         }
         const idx = cy * w + cx;
         if (occ[idx] >= 0) {
           const existing = this.state.buildings.find((it) => it.id === occ[idx]);
           if (!existing || existing.defId !== 'power_pylon') {
-            return { ok: false, cost: def.cost, reason: 'Bu alanda başka bir yapı bulunuyor.' };
+            return fail('sim.err.bld.occupied', undefined, def.cost);
           }
         }
         if (isRailTrackCell(this.state, cx, cy)) {
-          return { ok: false, cost: def.cost, reason: 'Bu karodan demiryolu geçiyor; ray üzerine yapı kurulamaz.' };
+          return fail('sim.err.bld.onRail', undefined, def.cost);
         }
         if (road[idx] > 0) {
-          return { ok: false, cost: def.cost, reason: 'Yol üzerine bina yerleştirilemez.' };
+          return fail('sim.err.bld.onRoad', undefined, def.cost);
         }
         if (terrain[idx] !== TERRAIN_WATER) {
           landCells++;
         } else if (!def.requiresWaterEdge) {
-          return { ok: false, cost: def.cost, reason: 'Su üzerine bu yapı yerleştirilemez.' };
+          return fail('sim.err.bld.onWater', undefined, def.cost);
         }
       }
     }
 
     if (def.requiresWaterEdge) {
       if (landCells < Math.ceil(totalCells / 2)) {
-        return {
-          ok: false,
-          cost: def.cost,
-          reason: `${def.name} kıyı şeridine (en az yarısı karada olacak şekilde) yerleştirilmelidir.`,
-        };
+        return fail('sim.err.bld.shoreline', { name: catRef('bld', def.id) }, def.cost);
       }
       // Tabanın ≤2 karo çevresinde su bulunmalı
       let hasWater = false;
@@ -1524,11 +1503,7 @@ export class ModernGame {
         }
       }
       if (!hasWater) {
-        return {
-          ok: false,
-          cost: def.cost,
-          reason: `${def.name} mutlaka deniz veya nehir kıyısına yerleştirilmelidir.`,
-        };
+        return fail('sim.err.bld.needWater', { name: catRef('bld', def.id) }, def.cost);
       }
     }
 
@@ -1548,31 +1523,23 @@ export class ModernGame {
         }
       }
       if (!hasRoad) {
-        return {
-          ok: false,
-          cost: def.cost,
-          reason: `${def.name} için yakında yol bağlantısı gereklidir.`,
-        };
+        return fail('sim.err.bld.needRoad', { name: catRef('bld', def.id) }, def.cost);
       }
     }
 
     // Eğimli arazide taban otomatik düzlenir (kazı/dolgu ücretli); çok dik yamaçta yapı kurulamaz
     const level = planFootprintLevel(grid, x, y, def.w, def.h);
     if (level.relief > BUILD_MAX_RELIEF) {
-      return {
-        ok: false,
-        cost: def.cost,
-        reason: `Arazi bu yapı için çok eğimli (taban farkı ${level.relief}, en fazla ${BUILD_MAX_RELIEF}). Önce Arazi → Düzle aracını kullanın.`,
-      };
+      return fail(
+        'sim.err.bld.tooSteep',
+        { relief: String(level.relief), max: String(BUILD_MAX_RELIEF) },
+        def.cost,
+      );
     }
     const totalCost = def.cost + level.units * BUILD_LEVEL_COST_PER_UNIT;
 
     if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
-      return {
-        ok: false,
-        cost: totalCost,
-        reason: `Yeterli bütçe yok (Gerekli: ${totalCost.toLocaleString('tr-TR')} ₵, Mevcut: ${this.state.money.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.have', { cost: totalCost, money: this.state.money }, totalCost);
     }
 
     return { ok: true, cost: totalCost };
@@ -1687,25 +1654,17 @@ export class ModernGame {
     }
     const waterSpan = longestWaterSpan(grid, pathIdxs);
     if (waterSpan > POWER_MAX_WATER_SPAN) {
-      return {
-        ok: false,
-        cost: 0,
-        reason: `Su üzerindeki tel açıklığı çok uzun (${waterSpan} karo, en fazla ${POWER_MAX_WATER_SPAN}) — direkler suya dikilemez; hattı daha dar bir geçitten çekin.`,
-      };
+      return fail('sim.err.power.waterSpan', { span: String(waterSpan), max: String(POWER_MAX_WATER_SPAN) });
     }
 
     if (valid.length === 0) {
       if (lockedHits > 0) {
-        return { ok: false, cost: 0, reason: 'Kilitli harita karesine elektrik hattı çekilemez.' };
+        return fail('sim.err.power.locked');
       }
       if (blockedHits > 0) {
-        return {
-          ok: false,
-          cost: 0,
-          reason: 'Elektrik direği bina veya imarlı alan üzerine yerleştirilemez; boş karolar seçin.',
-        };
+        return fail('sim.err.power.blocked');
       }
-      return { ok: false, cost: 0, reason: 'Elektrik direği yerleştirilecek uygun yeni karo yok.' };
+      return fail('sim.err.power.noCells');
     }
 
     // Seyrek direk yerleşimi: başlangıç, bitiş ve her 3–4 karoda bir direk (bina/imar/yol/su üstüne direk konmaz!)
@@ -1736,11 +1695,7 @@ export class ModernGame {
       pylonIndices.length * POWER_LINE_COST_PER_CELL + wireOnlyCount * POWER_WIRE_SPAN_COST,
     );
     if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
-      return {
-        ok: false,
-        cost: totalCost,
-        reason: `Elektrik hattı için yeterli bütçe yok (Gerekli: ${totalCost.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.powerLine', { cost: totalCost }, totalCost);
     }
 
     this.spend(totalCost);
@@ -1821,18 +1776,14 @@ export class ModernGame {
 
     if (valid.length === 0) {
       if (lockedHits > 0) {
-        return { ok: false, cost: 0, reason: 'Kilitli harita karesine su borusu döşenemez.' };
+        return fail('sim.err.pipe.locked');
       }
-      return { ok: false, cost: 0, reason: 'Su/kanalizasyon borusu döşenecek yeni karo yok.' };
+      return fail('sim.err.pipe.noCells');
     }
 
     const totalCost = valid.length * PIPE_COST_PER_CELL;
     if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
-      return {
-        ok: false,
-        cost: totalCost,
-        reason: `Boru hattı için yeterli bütçe yok (Gerekli: ${totalCost.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.pipe', { cost: totalCost }, totalCost);
     }
 
     this.spend(totalCost);
@@ -1861,10 +1812,10 @@ export class ModernGame {
   ): ModernActionResult {
     const unitCost = TERRAFORM_COST_BY_MODE[mode];
     if (unitCost === undefined) {
-      return { ok: false, cost: 0, reason: 'Geçersiz arazi düzenleme aracı seçildi.' };
+      return fail('sim.err.terra.invalidTool');
     }
     if (!cells || cells.length === 0) {
-      return { ok: false, cost: 0, reason: 'Düzenlenecek en az bir karo seçilmelidir.' };
+      return fail('sim.err.terra.noCells');
     }
 
     const { grid } = this.state;
@@ -1896,12 +1847,12 @@ export class ModernGame {
 
     if (candidates.length === 0) {
       if (lockedHits > 0) {
-        return { ok: false, cost: 0, reason: 'Kilitli harita karesinde arazi düzenlenemez.' };
+        return fail('sim.err.terra.locked');
       }
       if (protectedHits > 0) {
-        return { ok: false, cost: 0, reason: 'Bina veya yol bulunan karolarda arazi düzenlemesi yapılamaz.' };
+        return fail('sim.err.terra.protected');
       }
-      return { ok: false, cost: 0, reason: 'Arazi düzenlemesi için uygun karo bulunamadı.' };
+      return fail('sim.err.terra.noSuitable');
     }
 
     if (mode === 'slope' || mode === 'smooth') {
@@ -1956,16 +1907,12 @@ export class ModernGame {
     }
 
     if (planned.length === 0) {
-      return { ok: false, cost: 0, reason: 'Seçili alanda uygulanabilecek arazi değişikliği yok.' };
+      return fail('sim.err.terra.noChange');
     }
 
     const totalCost = planned.length * unitCost;
     if (!this.state.options.unlimitedMoney && this.state.money < totalCost) {
-      return {
-        ok: false,
-        cost: totalCost,
-        reason: `Arazi düzenlemesi için yeterli bütçe yok (Gerekli: ${totalCost.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.terraform', { cost: totalCost }, totalCost);
     }
 
     this.spend(totalCost);
@@ -2014,7 +1961,7 @@ export class ModernGame {
     const { grid } = this.state;
     const { w, occ, road, height, terrain } = grid;
     if (!this.isCellInBounds(opts.x, opts.y)) {
-      return { ok: false, cost: 0, reason: 'Fırça harita dışında.' };
+      return fail('sim.err.terra.brushOutside');
     }
     const waterLevel = computeWaterLevel(grid);
     const surfaceAt = (x: number, y: number): number => {
@@ -2058,23 +2005,18 @@ export class ModernGame {
 
     const cost = this.state.options.unlimitedMoney ? 0 : Math.round(plan.units * TERRAFORM_COST_PER_UNIT);
     if (plan.changes.length === 0) {
-      const reason =
+      const reasonKey =
         lockedHits > 0 && protectedHits === 0
-          ? 'Kilitli harita karesinde arazi düzenlenemez.'
+          ? 'sim.err.terra.locked'
           : protectedHits > 0
-            ? 'Bina veya yol bulunan karolarda arazi düzenlemesi yapılamaz.'
+            ? 'sim.err.terra.protected'
             : opts.mode === 'level' || opts.mode === 'smooth'
-              ? 'Bu alan zaten düz.'
-              : 'Seçili alanda uygulanabilecek arazi değişikliği yok.';
-      return { ok: false, cost: 0, reason, units: 0 };
+              ? 'sim.err.terra.alreadyFlat'
+              : 'sim.err.terra.noChange';
+      return { ...fail(reasonKey), units: 0 };
     }
     if (!this.state.options.unlimitedMoney && this.state.money < cost) {
-      return {
-        ok: false,
-        cost,
-        reason: `Arazi düzenlemesi için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`,
-        units: plan.units,
-      };
+      return { ...fail('sim.err.noMoney.terraform', { cost }, cost), units: plan.units };
     }
     if (opts.dryRun) {
       return { ok: true, cost, count: plan.changes.length, units: plan.units };
@@ -2193,7 +2135,7 @@ export class ModernGame {
     }
 
     if (items === 0) {
-      return { ok: false, cost: 0, reason: 'Seçili alanda yıkılacak yapı, yol veya hat bulunamadı.' };
+      return fail('sim.err.bulldoze.nothing');
     }
 
     const totalCost = items * BULLDOZE_COST_PER_ITEM;
@@ -2238,11 +2180,7 @@ export class ModernGame {
     }
     this.recomputeDemands();
     if (clamped >= 15) {
-      this.pushCitizenPost(
-        'Vergiler çok yükseldi! Aileler ve işletmeler başka şehirlere taşınmayı düşünüyor.',
-        'warn',
-        'high_tax',
-      );
+      this.pushCitizenPost('sim.warn.highTax', undefined, 'warn', 'high_tax');
     }
     return { ok: true, cost: 0 };
   }
@@ -2261,11 +2199,7 @@ export class ModernGame {
     }
     this.recomputeDemands();
     if (clamped >= 15) {
-      this.pushCitizenPost(
-        'Vergiler çok yükseldi! Aileler ve işletmeler başka şehirlere taşınmayı düşünüyor.',
-        'warn',
-        'high_tax',
-      );
+      this.pushCitizenPost('sim.warn.highTax', undefined, 'warn', 'high_tax');
     }
     return { ok: true, cost: 0 };
   }
@@ -2275,10 +2209,10 @@ export class ModernGame {
   takeLoan(loanId: ModernLoanId | string): ModernActionResult {
     const def = LOAN_CATALOG[loanId as ModernLoanId];
     if (!def) {
-      return { ok: false, cost: 0, reason: 'Geçersiz kredi paketi seçildi.' };
+      return fail('sim.err.loan.invalid');
     }
     if (this.state.loans.some((l) => l.id === def.id && l.active)) {
-      return { ok: false, cost: 0, reason: `${def.name} zaten aktif durumda.` };
+      return fail('sim.err.loan.active', { name: catRef('loan', def.id) });
     }
     const loan: ModernLoan = {
       id: def.id,
@@ -2296,7 +2230,8 @@ export class ModernGame {
       this.state.money = Math.round(this.state.money + def.principal);
     }
     this.pushCitizenPost(
-      `Belediye ${def.name} kullandı (+${def.principal.toLocaleString('tr-TR')} ₵). Aylık taksit: ${def.monthlyPayment.toLocaleString('tr-TR')} ₵.`,
+      'sim.news.loanTaken',
+      { name: catRef('loan', def.id), principal: def.principal, payment: def.monthlyPayment },
       'neutral',
     );
     return { ok: true, cost: 0 };
@@ -2305,23 +2240,16 @@ export class ModernGame {
   repayLoan(loanId: ModernLoanId | string): ModernActionResult {
     const idx = this.state.loans.findIndex((l) => l.id === loanId && l.active);
     if (idx === -1) {
-      return { ok: false, cost: 0, reason: 'Geri ödenecek aktif kredi bulunamadı.' };
+      return fail('sim.err.loan.noneActive');
     }
     const loan = this.state.loans[idx];
     const payoff = Math.max(0, Math.round(loan.remainingPrincipal));
     if (!this.state.options.unlimitedMoney && this.state.money < payoff) {
-      return {
-        ok: false,
-        cost: payoff,
-        reason: `Krediyi kapatmak için yeterli bütçe yok (Gerekli: ${payoff.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.loanPayoff', { cost: payoff }, payoff);
     }
     this.spend(payoff);
     this.state.loans.splice(idx, 1);
-    this.pushCitizenPost(
-      `${loan.name} tamamen kapatıldı! Şehir bütçesi faiz yükünden kurtuldu.`,
-      'happy',
-    );
+    this.pushCitizenPost('sim.news.loanRepaid', { name: catRef('loan', loan.id) }, 'happy');
     return { ok: true, cost: payoff };
   }
 
@@ -2347,10 +2275,10 @@ export class ModernGame {
     name?: string,
   ): ModernActionResult {
     if (!TRANSIT_KIND_LABELS[kind]) {
-      return { ok: false, cost: 0, reason: 'Geçersiz toplu taşıma türü.' };
+      return fail('sim.err.transit.invalidKind');
     }
     if (!stops || stops.length < 2) {
-      return { ok: false, cost: 0, reason: 'Toplu taşıma hattı için en az 2 durak gereklidir.' };
+      return fail('sim.err.transit.minStops');
     }
 
     const cleanStops: Array<{ x: number; y: number }> = [];
@@ -2358,7 +2286,10 @@ export class ModernGame {
     for (let i = 0; i < stops.length; i++) {
       const snap = snapTransitStop(this.state, kind, stops[i].x, stops[i].y);
       if (!snap.ok) {
-        return { ok: false, cost: 0, reason: `Durak ${i + 1}: ${snap.reason}` };
+        return fail('sim.err.transit.stopN', {
+          n: String(i + 1),
+          reason: snap.reasonMsg ? ref(snap.reasonMsg.k, snap.reasonMsg.p) : snap.reason,
+        });
       }
       const key = `${snap.x},${snap.y}`;
       if (seen.has(key)) continue;
@@ -2367,22 +2298,18 @@ export class ModernGame {
     }
 
     if (cleanStops.length < 2) {
-      return { ok: false, cost: 0, reason: 'En az 2 farklı durak seçilmelidir.' };
+      return fail('sim.err.transit.distinctStops');
     }
 
     // Güzergâh gerçek altyapıyı izlemeli: yol (otobüs/tramvay), ray (tren), su (vapur), tünel (metro)
     const route = computeTransitRoute(this.state, kind, cleanStops);
     if (!route.ok) {
-      return { ok: false, cost: 0, reason: route.reason };
+      return failFrom(route.reason, route.reasonMsg);
     }
 
     const cost = transitLineCost(kind, cleanStops.length, route.newTrackCells);
     if (!this.state.options.unlimitedMoney && this.state.money < cost) {
-      return {
-        ok: false,
-        cost,
-        reason: `Hat kurulumu için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.transitLine', { cost: cost }, cost);
     }
 
     this.spend(cost);
@@ -2416,14 +2343,19 @@ export class ModernGame {
 
     this.state.transitLines.push(line);
     recomputeCityFields(this.state);
-    const trackNote =
+    const openedKey =
       kind === 'train' && route.newTrackCells > 0
-        ? ` ${route.newTrackCells} karo demiryolu döşendi.`
+        ? 'sim.news.transitOpenedRail'
         : kind === 'tram' && route.newTrackCells > 0
-          ? ` ${route.newTrackCells} karo yola tramvay rayı döşendi.`
-          : '';
+          ? 'sim.news.transitOpenedTram'
+          : 'sim.news.transitOpened';
+    const lineRef =
+      name && name.trim()
+        ? line.name
+        : ref('sim.transit.defaultLineName', { kind: ref(`sim.transit.kindLine.${kind}`), n: String(id) });
     this.pushCitizenPost(
-      `Yeni ${line.name} (${cleanStops.length} durak) hizmete girdi!${trackNote} Trafik yükü azalıyor.`,
+      openedKey,
+      { line: lineRef, stops: String(cleanStops.length), cells: String(route.newTrackCells) },
       'happy',
     );
     return { ok: true, cost, count: cleanStops.length, lineId: id, buildingId: id };
@@ -2432,7 +2364,7 @@ export class ModernGame {
   /** Hattaki araç sayısını değiştirir (bakım gideri araç sayısıyla ölçeklenir). */
   setTransitLineVehicles(id: number, count: number): ModernActionResult {
     const line = this.state.transitLines.find((l) => l.id === id);
-    if (!line) return { ok: false, cost: 0, reason: 'Toplu taşıma hattı bulunamadı.' };
+    if (!line) return fail('sim.err.transit.lineNotFound');
     const next = clamp(Math.round(count), 1, TRANSIT_MAX_VEHICLES);
     if (next === line.vehicleCount) return { ok: true, cost: 0 };
     line.vehicleCount = next;
@@ -2444,7 +2376,7 @@ export class ModernGame {
   deleteTransitLine(id: number): ModernActionResult {
     const idx = this.state.transitLines.findIndex((l) => l.id === id);
     if (idx === -1) {
-      return { ok: false, cost: 0, reason: 'Silinecek toplu taşıma hattı bulunamadı.' };
+      return fail('sim.err.transit.deleteNotFound');
     }
     this.state.transitLines.splice(idx, 1);
     recomputeCityFields(this.state);
@@ -2457,22 +2389,18 @@ export class ModernGame {
     const gx = Math.round(x);
     const gy = Math.round(y);
     if (!this.isCellInBounds(gx, gy) || !this.isCellUnlocked(gx, gy)) {
-      return { ok: false, cost: 0, reason: 'Kavşak ayarı yalnızca açık harita alanındaki yollarda yapılabilir.' };
+      return fail('sim.err.junction.locked');
     }
     const idx = gy * this.state.grid.w + gx;
     if (this.state.grid.road[idx] === 0) {
-      return { ok: false, cost: 0, reason: 'Kavşak ayarı yapmak için bir yol karosu seçmelisiniz.' };
+      return fail('sim.err.junction.noRoad');
     }
 
     const key = `${gx},${gy}`;
     const prev = this.state.intersections[key];
     const cost = cfg.mode === 'roundabout' && prev?.mode !== 'roundabout' ? ROUNDABOUT_UPGRADE_COST : 0;
     if (cost > 0 && !this.state.options.unlimitedMoney && this.state.money < cost) {
-      return {
-        ok: false,
-        cost,
-        reason: `Dönel kavşak dönüşümü için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.roundabout', { cost: cost }, cost);
     }
 
     if (cost > 0) this.spend(cost);
@@ -2503,7 +2431,7 @@ export class ModernGame {
       while (id <= 255 && used.has(id)) id++;
     }
     if (id > 255) {
-      return { ok: false, cost: 0, reason: 'En fazla 255 mahalle oluşturulabilir.' };
+      return fail('sim.err.district.max');
     }
     this.state.nextDistrictId = id + 1;
 
@@ -2530,7 +2458,7 @@ export class ModernGame {
     cells: ReadonlyArray<{ x: number; y: number }>,
   ): ModernActionResult {
     if (districtId !== 0 && !this.state.districts.some((d) => d.id === districtId)) {
-      return { ok: false, cost: 0, reason: 'Seçili mahalle bulunamadı.' };
+      return fail('sim.err.district.selectedNotFound');
     }
 
     const { grid } = this.state;
@@ -2552,7 +2480,7 @@ export class ModernGame {
     }
 
     if (painted === 0) {
-      return { ok: false, cost: 0, reason: 'Mahalle boyanacak uygun yeni karo bulunamadı.' };
+      return fail('sim.err.district.noCells');
     }
 
     this.recomputeDistrictStats();
@@ -2565,11 +2493,11 @@ export class ModernGame {
   renameDistrict(districtId: number, name: string): ModernActionResult {
     const trimmed = name.trim();
     if (!trimmed) {
-      return { ok: false, cost: 0, reason: 'Mahalle adı boş olamaz.' };
+      return fail('sim.err.district.emptyName');
     }
     const d = this.state.districts.find((it) => it.id === districtId);
     if (!d) {
-      return { ok: false, cost: 0, reason: 'Mahalle bulunamadı.' };
+      return fail('sim.err.district.notFound');
     }
     d.name = trimmed.slice(0, 32);
     return { ok: true, cost: 0, districtId };
@@ -2577,11 +2505,11 @@ export class ModernGame {
 
   toggleDistrictPolicy(districtId: number, policyId: ModernPolicyId): ModernActionResult {
     if (!POLICY_CATALOG[policyId]) {
-      return { ok: false, cost: 0, reason: 'Geçersiz mahalle politikası.' };
+      return fail('sim.err.district.invalidPolicy');
     }
     const d = this.state.districts.find((it) => it.id === districtId);
     if (!d) {
-      return { ok: false, cost: 0, reason: 'Mahalle bulunamadı.' };
+      return fail('sim.err.district.notFound');
     }
 
     const pIdx = d.policies.indexOf(policyId);
@@ -2601,11 +2529,11 @@ export class ModernGame {
     spec: ModernDistrictSpecialization,
   ): ModernActionResult {
     if (spec !== 'none' && !SPECIALIZATION_CATALOG[spec as ModernActiveSpecialization]) {
-      return { ok: false, cost: 0, reason: 'Geçersiz mahalle uzmanlaşması seçildi.' };
+      return fail('sim.err.district.invalidSpec');
     }
     const d = this.state.districts.find((it) => it.id === districtId);
     if (!d) {
-      return { ok: false, cost: 0, reason: 'Mahalle bulunamadı.' };
+      return fail('sim.err.district.notFound');
     }
 
     d.specialization = spec;
@@ -2615,7 +2543,8 @@ export class ModernGame {
     if (spec !== 'none') {
       const def = SPECIALIZATION_CATALOG[spec as ModernActiveSpecialization];
       this.pushCitizenPost(
-        `${d.name} mahallesi "${def.name}" uzmanlaşmasına geçti! (${def.effectSummary})`,
+        'sim.news.districtSpec',
+        { district: d.name, spec: catRef('spec', def.id), effect: catRef('spec', def.id, 'effectSummary') },
         'happy',
       );
     }
@@ -2654,7 +2583,7 @@ export class ModernGame {
   deleteDistrict(districtId: number): ModernActionResult {
     const idx = this.state.districts.findIndex((d) => d.id === districtId);
     if (idx === -1) {
-      return { ok: false, cost: 0, reason: 'Silinecek mahalle bulunamadı.' };
+      return fail('sim.err.district.deleteNotFound');
     }
     this.state.districts.splice(idx, 1);
     const { district } = this.state.grid;
@@ -2688,7 +2617,7 @@ export class ModernGame {
       cond !== 'fog' &&
       cond !== 'snow'
     ) {
-      return { ok: false, cost: 0, reason: 'Geçersiz hava durumu seçildi.' };
+      return fail('sim.err.weather.invalid');
     }
     wState.condition = cond;
     wState.locked = true;
@@ -2704,7 +2633,7 @@ export class ModernGame {
   triggerDisaster(kind: ModernDisasterKind): ModernActionResult {
     const meta = DISASTER_META[kind];
     if (!meta) {
-      return { ok: false, cost: 0, reason: 'Geçersiz afet türü seçildi.' };
+      return fail('sim.err.disaster.invalid');
     }
 
     // Etkilenen bölge merkezi: dolu binaların ağırlık merkezi veya başlangıç noktası
@@ -2742,7 +2671,11 @@ export class ModernGame {
     this.state.weather.windBonusPct = bonuses.windBonusPct;
     this.state.weather.heatingLoadPct = bonuses.heatingLoadPct;
 
-    this.pushCitizenPost(`AFET UYARISI — ${meta.name}: ${meta.announcement}`, 'angry');
+    this.pushCitizenPost(
+      'sim.news.disasterAlert',
+      { name: ref(`sim.disaster.${kind}.name`), text: ref(`sim.disaster.${kind}.announce`) },
+      'angry',
+    );
     recomputeAllNetworks(this.state);
     recomputeCityFields(this.state);
     this.checkUtilityDeficitPosts();
@@ -2808,14 +2741,13 @@ export class ModernGame {
         Math.round(((dis.durationDays - dis.remainingDays) / Math.max(1, dis.durationDays)) * 100),
       );
       if (dis.remainingDays <= 0) {
-        const finishedName = dis.name;
+        const finishedName: TParam = DISASTER_META[dis.kind]
+          ? ref(`sim.disaster.${dis.kind}.name`)
+          : dis.name;
         s.activeDisaster = null;
         this.networksDirty = true;
         this.fieldsDirty = true;
-        this.pushCitizenPost(
-          `${finishedName} sona erdi! İtfaiye ve sağlık ekiplerimizin koordineli çalışmasıyla şehir hızla toparlandı.`,
-          'happy',
-        );
+        this.pushCitizenPost('sim.news.disasterOver', { name: finishedName }, 'happy');
       }
     } else if (s.options.disasters && s.pop >= 150 && s.tick > 0 && s.tick % 45 === 0) {
       if (this.rng.chance(0.22)) {
@@ -2898,11 +2830,11 @@ export class ModernGame {
   buyMapTile(tx: number, ty: number): ModernActionResult {
     const { tileCols, tileRows, unlockedTiles } = this.state.grid;
     if (tx < 0 || ty < 0 || tx >= tileCols || ty >= tileRows) {
-      return { ok: false, cost: 0, reason: 'Geçersiz harita karesi koordinatı.' };
+      return fail('sim.err.tile.invalid');
     }
     const tidx = ty * tileCols + tx;
     if (unlockedTiles[tidx] === 1) {
-      return { ok: false, cost: 0, reason: 'Bu harita karesi zaten açık.' };
+      return fail('sim.err.tile.alreadyOpen');
     }
 
     // Bitişiklik kontrolü
@@ -2913,30 +2845,18 @@ export class ModernGame {
       (ty + 1 < tileRows && unlockedTiles[(ty + 1) * tileCols + tx] === 1);
 
     if (!adj) {
-      return {
-        ok: false,
-        cost: 0,
-        reason: 'Yeni kare yalnızca mevcut açık bir harita karesine bitişik olabilir.',
-      };
+      return fail('sim.err.tile.notAdjacent');
     }
 
     if (!this.state.options.unlockAll && !this.state.options.unlockAllTiles && this.state.tilePurchaseCredits <= 0) {
-      return {
-        ok: false,
-        cost: 0,
-        reason: 'Yeni harita karesi açmak için bir sonraki kilometre taşına ulaşmalısınız.',
-      };
+      return fail('sim.err.tile.needMilestone');
     }
 
     const currentUnlocked = this.state.unlockedTiles.filter(Boolean).length;
     const cost = 12_000 + Math.max(0, currentUnlocked - 4) * 4_000;
 
     if (!this.state.options.unlimitedMoney && this.state.money < cost) {
-      return {
-        ok: false,
-        cost,
-        reason: `Harita karesi için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`,
-      };
+      return fail('sim.err.noMoney.tile', { cost: cost }, cost);
     }
 
     this.spend(cost);
@@ -2946,10 +2866,7 @@ export class ModernGame {
       this.state.tilePurchaseCredits--;
     }
 
-    this.pushCitizenPost(
-      'Belediye yeni imar bölgesini satın aldı! Şehrimiz yeni ufuklara genişliyor.',
-      'happy',
-    );
+    this.pushCitizenPost('sim.news.tileBought', undefined, 'happy');
     return { ok: true, cost };
   }
 
@@ -3611,7 +3528,13 @@ export class ModernGame {
         }
       }
       this.pushCitizenPost(
-        `Kilometre Taşı: ${next.name} (${next.pop.toLocaleString('tr-TR')} nüfus)! +${next.grant.toLocaleString('tr-TR')} ₵ hibe — ${next.summary}`,
+        'sim.news.milestone',
+        {
+          name: catRef('ms', next.index),
+          pop: next.pop,
+          grant: next.grant,
+          summary: catRef('ms', next.index, 'summary'),
+        },
         'happy',
       );
     }
@@ -3621,21 +3544,24 @@ export class ModernGame {
     const s = this.state;
     if (s.powerUseMW > s.powerProdMW && s.powerUseMW > 0) {
       this.pushCitizenPost(
-        `⚡ Elektrik açığı (${Math.round(s.powerProdMW)}/${Math.round(s.powerUseMW)} MW)! Yeni bir santral veya rüzgâr türbini ekleyin.`,
+        'sim.warn.powerDeficit',
+        { prod: String(Math.round(s.powerProdMW)), use: String(Math.round(s.powerUseMW)) },
         'angry',
         'power_deficit',
       );
     }
     if (s.waterUseM3 > s.waterProdM3 && s.waterUseM3 > 0) {
       this.pushCitizenPost(
-        `💧 Su açığı (${Math.round(s.waterProdM3)}/${Math.round(s.waterUseM3)} m³)! Yeni bir su pompası veya su kulesi ekleyin.`,
+        'sim.warn.waterDeficit',
+        { prod: String(Math.round(s.waterProdM3)), use: String(Math.round(s.waterUseM3)) },
         'angry',
         'water_deficit',
       );
     }
     if (s.sewageUseM3 > s.sewageCapM3 && s.sewageUseM3 > 0) {
       this.pushCitizenPost(
-        `🚰 Kanalizasyon açığı (${Math.round(s.sewageCapM3)}/${Math.round(s.sewageUseM3)} m³)! Yeni bir arıtma tesisi veya deşarj ekleyin.`,
+        'sim.warn.sewageDeficit',
+        { cap: String(Math.round(s.sewageCapM3)), use: String(Math.round(s.sewageUseM3)) },
         'angry',
         'sewage_deficit',
       );
@@ -3663,25 +3589,13 @@ export class ModernGame {
     }
 
     if (!hasPowerDeficit && noPower > 0) {
-      this.pushCitizenPost(
-        `Elektrik kesintisi yaşanıyor (${noPower} bina)! Santral kapasitesini ve direk hatlarını kontrol etmeliyiz.`,
-        'angry',
-        'no_power',
-      );
+      this.pushCitizenPost('sim.warn.noPower', { n: String(noPower) }, 'angry', 'no_power');
     }
     if (!hasWaterDeficit && noWater > 0) {
-      this.pushCitizenPost(
-        `Musluklardan su akmıyor (${noWater} bina)! Su pompası/kulesi ve yeraltı boru hattı gerekiyor.`,
-        'angry',
-        'no_water',
-      );
+      this.pushCitizenPost('sim.warn.noWater', { n: String(noWater) }, 'angry', 'no_water');
     }
     if (!hasSewageDeficit && noSewage > 0) {
-      this.pushCitizenPost(
-        `Kanalizasyon kapasitesi yetersiz (${noSewage} bina)! Deşarj veya arıtma tesisi bağlanmalı.`,
-        'angry',
-        'no_sewage',
-      );
+      this.pushCitizenPost('sim.warn.noSewage', { n: String(noSewage) }, 'angry', 'no_sewage');
     }
   }
 
@@ -3847,6 +3761,8 @@ export class ModernGame {
     const label = `${MONTH_LABELS_TR[(s.date.m - 1) % 12]} ${s.date.y}`;
     s.financeHistory.push({
       label,
+      month: s.date.m,
+      year: s.date.y,
       income: roundInc,
       expense: roundExp,
       net,
@@ -3860,11 +3776,7 @@ export class ModernGame {
 
     // Mutlu büyüyen şehir için periyodik olumlu vatandaş paylaşımı
     if (s.pop >= 100 && s.happiness >= 75 && s.history.length % 4 === 0) {
-      this.pushCitizenPost(
-        `${s.cityName} her geçen gün güzelleşiyor! Yeni komşular, canlı caddeler ve düzenli hizmetler harika.`,
-        'happy',
-        'happy_growth',
-      );
+      this.pushCitizenPost('sim.news.happyGrowth', { city: s.cityName }, 'happy', 'happy_growth');
     }
   }
 

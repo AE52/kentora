@@ -20,6 +20,7 @@ saklanır.
 - **Gece-gündüz döngüsü:** pencere ışıkları, sokak lambaları ve gece renk derecelendirmesi.
 - **Mevsimler ve hava durumu:** yağmur, kar ve mevsime göre değişen manzara.
 - Üç özgün harita, harita düzenleyici, kilometre taşları ve prosedürel ses.
+- **Türkçe ve İngilizce arayüz:** başlangıç ekranından ya da oyun içi ayarlardan anında dil değiştirme.
 
 **Çevrimiçi mod yakında.**
 
@@ -57,7 +58,21 @@ set district policies and enjoy day-night cycles and seasons. Saves are kept in 
 
 ```bash
 npm install
-npm run dev
+npm run dev      # dev server (http://localhost:5173)
+npm run build    # production build (dist/)
+npm test         # unit tests
 ```
 
-An online mode is coming soon. The user interface is in Turkish.
+### Language
+
+The game is fully playable in **English** and **Turkish**. It starts in Turkish for Turkish-language browsers
+and in English everywhere else; switch any time with the **TR / EN** toggle on the start screen or in the
+in-game settings (the speaker button in the top bar). The choice is remembered in your browser.
+
+### Controls
+
+- **Left click:** use the selected tool · **Right / middle drag** or **WASD:** pan the map
+- **Mouse wheel:** zoom in / out · **Esc:** drop the current tool
+- **Space:** pause / resume
+
+An online mode is coming soon.

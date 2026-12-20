@@ -1,5 +1,7 @@
 // Kentora — Saf ve deterministik veri modeli.
 
+import type { TMsg } from '../i18n/i18n';
+
 export type ModernMapId = 'marmar_koyu' | 'dicleyaka' | 'bozdag';
 
 export type ModernRoadType =
@@ -350,6 +352,8 @@ export interface ModernCitizenPost {
   author: string;
   handle: string;
   text: string;
+  /** Çevrilebilir mesaj (arayüz `postText()` ile gösterir; eski kayıtlarda yok → `text`). */
+  msg?: TMsg;
   mood: ModernMood;
 }
 
@@ -371,6 +375,8 @@ export interface ModernActionResult {
   lineId?: number;
   districtId?: number;
   reason?: string;
+  /** `reason` metninin çevrilebilir mesajı (arayüz `resultReason()` / `tm(reasonMsg, reason)` ile gösterir). */
+  reasonMsg?: TMsg;
   /** Yol inşasında oluşan köprü / viyadük / tünel / rampa / katlı kesişim karo sayıları. */
   elevation?: { bridge: number; viaduct: number; tunnel: number; ramp: number; crossing: number };
 }
@@ -396,7 +402,11 @@ export interface ModernLoan {
 }
 
 export interface ModernFinancePoint {
+  /** Türkçe "Ay Yıl" etiketi (eski kayıtlar); arayüz `financePointLabel()` ile etkin dilde gösterir. */
   label: string;
+  /** Ay (1..12) ve yıl — yerelleştirilmiş etiket için (eski kayıtlarda yok). */
+  month?: number;
+  year?: number;
   income: number;
   expense: number;
   net: number;
@@ -432,6 +442,8 @@ export interface ModernTransitLine {
   roadSig?: number;
   /** Hat çalışamıyorsa Türkçe gerekçe (yol koptu, gar yıkıldı…). */
   broken?: string;
+  /** `broken` gerekçesinin çevrilebilir mesajı (eski kayıtlarda yok). */
+  brokenMsg?: TMsg;
   /** Aylık taşıma kapasitesi (yolcu). */
   capacity?: number;
   /** Yürüme mesafesindeki sakin + çalışan sayısı. */

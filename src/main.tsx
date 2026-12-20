@@ -2,7 +2,8 @@
 import { Application } from 'pixi.js';
 import { render } from 'preact';
 import { ctl } from './controller';
-import { App } from './shell/App';
+import { onLangChange } from './modern/i18n/i18n';
+import { App, applyDocumentTexts } from './shell/App';
 import './shell/shell.css';
 
 /** Belge kaymasını ve arayüz üstünde tarayıcı pinch-to-zoom kaymasını kilitler. */
@@ -31,6 +32,8 @@ function installViewportGuards(): void {
 
 async function boot(): Promise<void> {
   installViewportGuards();
+  applyDocumentTexts();
+  onLangChange(applyDocumentTexts);
   render(<App />, document.getElementById('ui')!);
   try {
     const app = new Application();
@@ -45,7 +48,7 @@ async function boot(): Promise<void> {
     ctl.app = app;
   } catch (err) {
     console.error(err);
-    ctl.bootError = 'Grafik motoru başlatılamadı. Tarayıcınızın WebGL desteğini kontrol edin.';
+    ctl.bootError = 'shell.webglError';
   }
   ctl.setScreen('menu');
   (window as unknown as { ctl: typeof ctl }).ctl = ctl;
