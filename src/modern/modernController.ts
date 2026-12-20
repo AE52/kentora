@@ -1,0 +1,3225 @@
+// Kentora — Kontrolcü, Araçlar, Önizleme, Girdi, Ses ve Simülasyon Döngüsü.
+
+import { ctl } from '../controller';
+import { modernSound, type ModernAudioSettings, type ModernWeather } from './audio/modernSound';
+import { loadModernAssets } from './render/modernAssets';
+import { ModernRenderer } from './render/modernRenderer';
+import type {
+  IModernRenderer,
+  ModernFollowedVehicle,
+  ModernPreviewCell,
+  ModernPreviewState,
+  ModernRoadDrawMode,
+  ModernZoneDrawMode,
+} from './render/modernRenderTypes';
+import {
+  BUILDING_CATALOG,
+  BULLDOZE_COST_PER_ITEM,
+  MODERN_MILESTONES,
+  PIPE_COST_PER_CELL,
+  POWER_LINE_COST_PER_CELL,
+  ROAD_CATALOG,
+  TERRAFORM_COST_BY_MODE,
+  ZONE_CATALOG,
+} from './sim/catalog';
+import { ModernGame, saveCustomMap } from './sim/modernGame';
+import {
+  ROAD_CODE_TO_TYPE,
+  ROAD_TYPE_TO_CODE,
+  TERRAIN_FOREST,
+  TERRAIN_ROCK,
+  TERRAIN_WATER,
+  ZONE_TYPE_TO_CODE,
+  type ModernBuilding,
+  type ModernCitizenPost,
+  type ModernCustomMapData,
+  type ModernDetailedTaxZoneKey,
+  type ModernDisasterKind,
+  type ModernDistrict,
+  type ModernDistrictSpecialization,
+  type ModernIntersectionConfig,
+  type ModernLoanId,
+  type ModernMapId,
+  type ModernOptions,
+  type ModernOverlay,
+  type ModernPolicyId,
+  type ModernRoadElevation,
+  type ModernRoadType,
+  type ModernServiceBudgetKey,
+  type ModernTaxZoneKey,
+  type ModernTerraformMode,
+  type ModernTransitKind,
+  type ModernTransitLine,
+  type ModernWeatherCondition,
+  type ModernZoneType,
+} from './sim/types';
+
+export type ModernToolKind =
+  | 'inspect'
+  | 'road'
+  | 'road_upgrade'
+  | 'road_flip'
+  | 'zone'
+  | 'building'
+  | 'power_line'
+  | 'pipe'
+  | 'transit_line'
+  | 'district'
+  | 'terraform'
+  | 'bulldoze'
+  | 'tile_buy';
+
+export interface ModernTool {
+  kind: ModernToolKind;
+  roadType?: ModernRoadType;
+  roadDrawMode?: ModernRoadDrawMode;
+  zoneType?: ModernZoneType;
+  zoneDrawMode?: ModernZoneDrawMode;
+  buildingTypeId?: string;
+  transitKind?: ModernTransitKind;
+  districtId?: number;
+  terraformMode?: ModernTerraformMode;
+}
+
+export type ModernDrawer = 'none' | 'budget' | 'feed' | 'milestones' | 'stats' | 'transit' | 'districts';
+export type ModernToolbarCategory =
+  | 'roads'
+  | 'zones'
+  | 'power'
+  | 'water'
+  | 'services'
+  | 'park'
+  | 'transit'
+  | 'terraform'
+  | 'bulldoze';
+export type ModernDayTimeMode = 'cycle' | 'morning' | 'noon' | 'sunset' | 'night';
+
+export interface ModernToast {
+  id: number;
+  text: string;
+  tone: 'info' | 'ok' | 'warn' | 'err';
+}
+
+export interface ModernMilestoneBanner {
+  index: number;
+  name: string;
+  pop: number;
+  grant: number;
+  tileGrants: number;
+  summary: string;
+}
+
+interface GridPt {
+  x: number;
+  y: number;
+}
+
+const DAYS_PER_SEC: Record<0 | 1 | 2 | 3, number> = {
+  0: 0,
+  1: 1.25,
+  2: 3.2,
+  3: 7.5,
+};
+
+const ROAD_ZONE_MAX_DIST = 4;
+const POWER_WIRE_SPAN_COST = 10;
+
+const TRANSIT_KIND_NAMES: Record<ModernTransitKind, string> = {
+  bus: 'Otobüs Hattı',
+  tram: 'Tramvay Hattı',
+  metro: 'Metro Hattı',
+  train: 'Tren Hattı',
+};
+
+function hasAnyRoadWithin(game: ModernGame, x: number, y: number, radius: number): boolean {
+  const { w, h, road } = game.state.grid;
+  const minY = Math.max(0, y - radius);
+  const maxY = Math.min(h - 1, y + radius);
+  const minX = Math.max(0, x - radius);
+  const maxX = Math.min(w - 1, x + radius);
+  for (let yy = minY; yy <= maxY; yy++) {
+    const row = yy * w;
+    for (let xx = minX; xx <= maxX; xx++) {
+      if (road[row + xx] > 0) return true;
+    }
+  }
+  return false;
+}
+
+/** İki nokta arasında kopuksuz (4-komşulu) karo çizgisi üretir. */
+function rasterLine4(x0: number, y0: number, x1: number, y1: number): GridPt[] {
+  const out: GridPt[] = [{ x: x0, y: y0 }];
+  let cx = x0;
+  let cy = y0;
+  const dx = Math.abs(x1 - x0);
+  const dy = Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1;
+  const sy = y0 < y1 ? 1 : -1;
+  let err = dx - dy;
+
+  while (cx !== x1 || cy !== y1) {
+    const e2 = 2 * err;
+    const stepX = e2 > -dy;
+    const stepY = e2 < dx;
+    if (stepX && stepY) {
+      // Köşe adımı ekleyerek 4-komşulu süreklilik sağla
+      if (dx >= dy) {
+        cx += sx;
+        out.push({ x: cx, y: cy });
+        cy += sy;
+        out.push({ x: cx, y: cy });
+      } else {
+        cy += sy;
+        out.push({ x: cx, y: cy });
+        cx += sx;
+        out.push({ x: cx, y: cy });
+      }
+      err -= dy;
+      err += dx;
+    } else if (stepX) {
+      err -= dy;
+      cx += sx;
+      out.push({ x: cx, y: cy });
+    } else if (stepY) {
+      err += dx;
+      cy += sy;
+      out.push({ x: cx, y: cy });
+    }
+  }
+  return out;
+}
+
+/** 3 noktalı kuadratik Bezier eğrisini 4-komşulu karo dizisine dönüştürür. */
+function rasterQuadraticBezier(p0: GridPt, p1: GridPt, p2: GridPt): GridPt[] {
+  const chord = Math.hypot(p1.x - p0.x, p1.y - p0.y) + Math.hypot(p2.x - p1.x, p2.y - p1.y);
+  const steps = Math.max(8, Math.min(260, Math.ceil(chord * 2.2)));
+  const out: GridPt[] = [];
+  const seen = new Set<string>();
+  let prev: GridPt | null = null;
+
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const mt = 1 - t;
+    const gx = Math.round(mt * mt * p0.x + 2 * mt * t * p1.x + t * t * p2.x);
+    const gy = Math.round(mt * mt * p0.y + 2 * mt * t * p1.y + t * t * p2.y);
+    if (prev) {
+      const seg = rasterLine4(prev.x, prev.y, gx, gy);
+      for (const pt of seg) {
+        const key = `${pt.x},${pt.y}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(pt);
+        }
+      }
+    } else {
+      seen.add(`${gx},${gy}`);
+      out.push({ x: gx, y: gy });
+    }
+    prev = { x: gx, y: gy };
+  }
+  return out;
+}
+
+function rasterRect(p0: GridPt, p1: GridPt): GridPt[] {
+  const minX = Math.min(p0.x, p1.x);
+  const maxX = Math.max(p0.x, p1.x);
+  const minY = Math.min(p0.y, p1.y);
+  const maxY = Math.max(p0.y, p1.y);
+  const out: GridPt[] = [];
+  // Çok dev seçimleri makul üst sınırla koru
+  const maxCells = 1600;
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      out.push({ x, y });
+      if (out.length >= maxCells) return out;
+    }
+  }
+  return out;
+}
+
+function hasZonableRoadNear(game: ModernGame, x: number, y: number): { zonable: boolean; highwayOnly: boolean } {
+  const { w, h, road } = game.state.grid;
+  const minY = Math.max(0, y - ROAD_ZONE_MAX_DIST);
+  const maxY = Math.min(h - 1, y + ROAD_ZONE_MAX_DIST);
+  const minX = Math.max(0, x - ROAD_ZONE_MAX_DIST);
+  const maxX = Math.min(w - 1, x + ROAD_ZONE_MAX_DIST);
+  let highwayFound = false;
+
+  for (let yy = minY; yy <= maxY; yy++) {
+    const row = yy * w;
+    for (let xx = minX; xx <= maxX; xx++) {
+      const rc = road[row + xx];
+      if (rc === 0) continue;
+      const rt = ROAD_CODE_TO_TYPE[rc];
+      if (rt && ROAD_CATALOG[rt].zonable) {
+        return { zonable: true, highwayOnly: false };
+      }
+      if (rc === ROAD_TYPE_TO_CODE.highway || rc === ROAD_TYPE_TO_CODE.highway_ramp) {
+        highwayFound = true;
+      }
+    }
+  }
+  return { zonable: false, highwayOnly: highwayFound };
+}
+
+export class ModernController {
+  game: ModernGame | null = null;
+  renderer: IModernRenderer | null = null;
+
+  tool: ModernTool = { kind: 'inspect' };
+  activeCategory: ModernToolbarCategory | null = null;
+  selectedRoadType: ModernRoadType = 'road_2l';
+  roadDrawMode: ModernRoadDrawMode = 'straight';
+  roadElev: ModernRoadElevation = 0;
+  selectedZoneType: ModernZoneType = 'res_low';
+  zoneDrawMode: ModernZoneDrawMode = 'brush';
+  selectedTerraformMode: ModernTerraformMode = 'raise';
+  terraformBrushSize: 1 | 3 | 5 = 3;
+
+  overlay: ModernOverlay = 'none';
+  private autoOverlay: ModernOverlay | null = null;
+  drawer: ModernDrawer = 'none';
+  overlayMenuOpen = false;
+  hudHidden = false;
+
+  selectedBuildingId: number | null = null;
+  selectedIntersection: GridPt | null = null;
+  followedVehicle: ModernFollowedVehicle | null = null;
+  transitStops: GridPt[] = [];
+  selectedDistrictId: number | null = null;
+  districtBrushSize = 4;
+  starterGuideDismissed = false;
+  utilityCrisisDismissedPower = false;
+  utilityCrisisDismissedWater = false;
+  hoveredCell: GridPt | null = null;
+  preview: ModernPreviewState | null = null;
+
+  dayHour = 10.5;
+  dayTimeMode: ModernDayTimeMode = 'cycle';
+  weatherPreview: ModernWeatherCondition | null = null;
+  photoFlashText: string | null = null;
+  mapEditorMode = false;
+  editorMapName = 'Yeni Özel Harita';
+  editorMapId: string | null = null;
+  assetsReady = false;
+  assetsLoading = false;
+
+  toasts: ModernToast[] = [];
+  milestoneBanner: ModernMilestoneBanner | null = null;
+  popDelta = 0;
+
+  version = 0;
+
+  private listeners = new Set<() => void>();
+  private toastId = 0;
+  private milestoneTimer: ReturnType<typeof setTimeout> | null = null;
+  private photoFlashTimer: ReturnType<typeof setTimeout> | null = null;
+  private rafId: number | null = null;
+  private lastFrameMs = 0;
+  private dayAccum = 0;
+  private lastEmitMs = 0;
+  private lastAmbienceUpdateMs = 0;
+  private lastFollowSyncMs = 0;
+  private lastKnownPop = 0;
+  private lastKnownMilestone = -1;
+  private lastKnownDisasterTick = -1;
+  private lastAutoSaveYear = 2026;
+  private lastAutoSaveMonth = 1;
+  private approxZoom = 0.92;
+
+  // İşaretçi sürükleme / eğri durumları
+  private dragging = false;
+  private dragStart: GridPt | null = null;
+  private dragPath: GridPt[] = [];
+  private dragPathSeen = new Set<string>();
+  private curvePoints: GridPt[] = [];
+  private rightClickStart: { x: number; y: number } | null = null;
+  private cleanupInput: (() => void) | null = null;
+  private soundUnsub: (() => void) | null = null;
+  private firstGestureCleanup: (() => void) | null = null;
+
+  constructor() {
+    ctl.registerModernUnmount(() => this.unmount());
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit(): void {
+    this.version++;
+    this.lastEmitMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    for (const fn of this.listeners) fn();
+  }
+
+  private emitThrottled(): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - this.lastEmitMs >= 110) {
+      this.emit();
+    }
+  }
+
+  get selectedBuilding(): ModernBuilding | null {
+    if (!this.game || this.selectedBuildingId === null) return null;
+    const found = this.game.state.buildings.find((b) => b.id === this.selectedBuildingId) ?? null;
+    if (!found) {
+      this.selectedBuildingId = null;
+    }
+    return found;
+  }
+
+  get fps(): number {
+    return this.renderer ? Math.round(this.renderer.getFps()) : 60;
+  }
+
+  hasSave(): boolean {
+    return ModernGame.hasSave();
+  }
+
+  toast(text: string, tone: ModernToast['tone'] = 'info'): void {
+    const existing = this.toasts.find((t) => t.text === text);
+    if (existing) return;
+    const id = ++this.toastId;
+    this.toasts.push({ id, text, tone });
+    if (this.toasts.length > 3) this.toasts.shift();
+    this.emit();
+    setTimeout(() => {
+      this.toasts = this.toasts.filter((t) => t.id !== id);
+      this.emit();
+    }, 3600);
+  }
+
+  dismissMilestoneBanner(): void {
+    if (this.milestoneTimer !== null) {
+      clearTimeout(this.milestoneTimer);
+      this.milestoneTimer = null;
+    }
+    this.milestoneBanner = null;
+    this.emit();
+  }
+
+  dismissStarterGuide(): void {
+    this.starterGuideDismissed = true;
+    this.emit();
+  }
+
+  dismissUtilityCrisisBanner(kind: 'power' | 'water' | 'all' = 'all'): void {
+    modernSound.play('click');
+    if (kind === 'power' || kind === 'all') {
+      this.utilityCrisisDismissedPower = true;
+    }
+    if (kind === 'water' || kind === 'all') {
+      this.utilityCrisisDismissedWater = true;
+    }
+    this.emit();
+  }
+
+  focusUtilityCrisis(kind: 'power' | 'water'): void {
+    if (!this.game) return;
+    modernSound.play('tab');
+    this.overlayMenuOpen = false;
+    this.activeCategory = kind;
+    if (kind === 'power') {
+      const curId = this.tool.kind === 'building' ? this.tool.buildingTypeId : undefined;
+      const curDef = curId ? BUILDING_CATALOG[curId] : undefined;
+      const alreadyPowerTool =
+        this.tool.kind === 'power_line' || curDef?.category === 'power';
+      if (!alreadyPowerTool) {
+        this.setTool({ kind: 'building', buildingTypeId: 'wind_turbine' });
+      }
+    } else {
+      const curId = this.tool.kind === 'building' ? this.tool.buildingTypeId : undefined;
+      const curDef = curId ? BUILDING_CATALOG[curId] : undefined;
+      const alreadyWaterTool =
+        this.tool.kind === 'pipe' ||
+        curDef?.category === 'water' ||
+        curDef?.category === 'sewage';
+      if (!alreadyWaterTool) {
+        const s = this.game.state;
+        const sewageDeficit = s.sewageUseM3 > 0 && s.sewageUseM3 > s.sewageCapM3;
+        const waterDeficit = s.waterUseM3 > 0 && s.waterUseM3 > s.waterProdM3;
+        if (sewageDeficit && !waterDeficit) {
+          this.setTool({ kind: 'building', buildingTypeId: 'sewage_treatment_small' });
+        } else if (waterDeficit) {
+          this.setTool({ kind: 'building', buildingTypeId: 'water_tower' });
+        } else {
+          this.setTool({ kind: 'pipe' });
+        }
+      }
+    }
+    this.overlay = kind;
+    this.autoOverlay = null;
+    this.renderer?.setOverlay(kind);
+    this.syncRendererModes();
+    this.emit();
+  }
+
+  // --- Oyun Başlatma / Yükleme / Yaşam Döngüsü ---
+
+  private computeAmbienceParams(): {
+    population: number;
+    trafficIntensity: number;
+    weather: ModernWeather;
+    isNight: boolean;
+    zoom: number;
+  } {
+    const s = this.game?.state;
+    const pop = s?.pop ?? 0;
+    const traf = s?.trafficStats;
+    let trafficIntensity = 0;
+    if (traf) {
+      const flowLoad = Math.max(0, Math.min(1, (100 - traf.flowPct) / 100));
+      const vehLoad = Math.min(
+        1,
+        (traf.activeCars + traf.activeTrucks * 1.4 + traf.activeTransit * 1.1) / 55,
+      );
+      trafficIntensity = Math.min(1, flowLoad * 0.55 + vehLoad * 0.55);
+    }
+    const weather = (this.weatherPreview ?? s?.weather?.condition ?? 'sunny') as ModernWeather;
+    const isNight = this.dayHour < 6 || this.dayHour >= 20;
+    return {
+      population: pop,
+      trafficIntensity,
+      weather,
+      isNight,
+      zoom: this.approxZoom,
+    };
+  }
+
+  private sampleApproxZoom(): void {
+    if (!this.renderer || typeof window === 'undefined') return;
+    const cx = window.innerWidth * 0.5;
+    const cy = window.innerHeight * 0.5;
+    const spanPx = 320;
+    const p0 = this.renderer.screenToGrid(cx - spanPx * 0.5, cy);
+    const p1 = this.renderer.screenToGrid(cx + spanPx * 0.5, cy);
+    if (!p0 || !p1) return;
+    const gridDist = Math.hypot(p1.gx - p0.gx, p1.gy - p0.gy);
+    if (gridDist >= 0.5) {
+      const est = spanPx / (gridDist * 45.25);
+      this.approxZoom = Math.max(0.35, Math.min(2.2, est));
+    }
+  }
+
+  private installFirstGestureAudio(): void {
+    this.firstGestureCleanup?.();
+    if (typeof window === 'undefined') return;
+    const onGesture = () => {
+      if (!this.game || ctl.screen !== 'modern') return;
+      modernSound.unlock();
+      modernSound.startAmbience(this.computeAmbienceParams());
+      if (modernSound.isUnlocked()) {
+        this.firstGestureCleanup?.();
+        this.firstGestureCleanup = null;
+      }
+    };
+    window.addEventListener('pointerdown', onGesture, { capture: true, passive: true });
+    window.addEventListener('keydown', onGesture, { capture: true, passive: true });
+    this.firstGestureCleanup = () => {
+      window.removeEventListener('pointerdown', onGesture, true);
+      window.removeEventListener('keydown', onGesture, true);
+    };
+  }
+
+  async startNewCity(
+    mapId: ModernMapId,
+    cityName: string,
+    options: ModernOptions,
+    seed = Math.floor(Math.random() * 900_000) + 100_000,
+  ): Promise<void> {
+    modernSound.unlock();
+    modernSound.play('click');
+    const game = ModernGame.create(mapId, seed, options);
+    const trimmed = cityName.trim();
+    if (trimmed) {
+      game.state.cityName = trimmed.slice(0, 32);
+    }
+    await this.mountGame(game, false);
+    this.toast(`${game.state.cityName} kuruldu! Yol, elektrik ve suyla başlayın.`, 'ok');
+  }
+
+  async startMapEditor(baseMapId: ModernMapId, customMap?: ModernCustomMapData): Promise<void> {
+    modernSound.unlock();
+    modernSound.play('click');
+    const seed = Math.floor(Math.random() * 900_000) + 100_000;
+    const game = ModernGame.create(baseMapId, seed, {
+      unlimitedMoney: true,
+      unlockAll: true,
+      unlockAllTiles: true,
+      disasters: false,
+      ...(customMap ? { customMap, customMapId: customMap.id } : {}),
+    });
+    game.setSpeed(0);
+    await this.mountGame(game, true, {
+      name: customMap ? customMap.name : `${game.state.cityName} (Özel)`,
+      id: customMap?.id ?? null,
+    });
+    this.toast('Harita Düzenleyici hazır! Araziyi şekillendirin, ağaç/otoyol ekleyip kaydedin.', 'info');
+  }
+
+  setEditorMapName(name: string): void {
+    this.editorMapName = name.slice(0, 40);
+    this.emit();
+  }
+
+  selectEditorHighway(): void {
+    modernSound.play('click');
+    this.selectedRoadType = 'highway';
+    this.roadDrawMode = 'straight';
+    this.setTool({ kind: 'road', roadType: 'highway', roadDrawMode: 'straight' });
+  }
+
+  saveEditorMap(): ModernCustomMapData | null {
+    if (!this.game) return null;
+    const cleanName = this.editorMapName.trim() || 'Özel Harita';
+    this.editorMapName = cleanName;
+    const exported = this.game.exportCustomMap(cleanName, this.editorMapId ?? undefined);
+    const saved = saveCustomMap(exported);
+    this.editorMapId = saved.id;
+    modernSound.play('milestone');
+    this.toast(`"${saved.name}" özel haritası kaydedildi!`, 'ok');
+    this.emit();
+    return saved;
+  }
+
+  async playFromEditor(): Promise<void> {
+    if (!this.game) return;
+    const baseMapId = this.game.state.mapId;
+    const saved = this.saveEditorMap();
+    if (!saved) return;
+    await this.startNewCity(baseMapId, saved.name, {
+      startMoney: 75_000,
+      unlimitedMoney: false,
+      unlockAll: false,
+      unlockAllTiles: false,
+      disasters: false,
+      customMap: saved,
+      customMapId: saved.id,
+    });
+  }
+
+  exitEditorToSetup(): void {
+    modernSound.play('click');
+    this.unmount();
+    ctl.openModernSetup();
+  }
+
+  async loadSavedCity(): Promise<boolean> {
+    const loaded = ModernGame.load();
+    if (!loaded) {
+      modernSound.play('error');
+      this.toast('Kayıtlı modern şehir okunamadı.', 'err');
+      return false;
+    }
+    modernSound.unlock();
+    modernSound.play('click');
+    await this.mountGame(loaded, false);
+    this.toast(`${loaded.state.cityName} kaydı yüklendi.`, 'ok');
+    return true;
+  }
+
+  saveCity(silent = false): boolean {
+    if (!this.game) return false;
+    const ok = this.game.save();
+    if (!silent) {
+      if (ok) {
+        modernSound.play('milestone');
+        this.toast('Şehir kaydedildi.', 'ok');
+      } else {
+        modernSound.play('error');
+        this.toast('Şehir kaydedilemedi (depolama erişimi kapalı).', 'err');
+      }
+    }
+    return ok;
+  }
+
+  private async ensureAssetsLoaded(): Promise<void> {
+    if (this.assetsReady) return;
+    this.assetsLoading = true;
+    this.emit();
+    try {
+      await loadModernAssets();
+      this.assetsReady = true;
+    } catch (err) {
+      console.warn('Modern varlıklar kısmen yüklendi:', err);
+      this.assetsReady = true;
+    } finally {
+      this.assetsLoading = false;
+    }
+  }
+
+  private async mountGame(
+    game: ModernGame,
+    editorMode = false,
+    editorMeta?: { name: string; id: string | null },
+  ): Promise<void> {
+    this.unmount();
+
+    await this.ensureAssetsLoaded();
+
+    this.game = game;
+    this.mapEditorMode = editorMode;
+    this.editorMapName = editorMeta?.name ?? game.state.cityName;
+    this.editorMapId = editorMeta?.id ?? null;
+    this.tool = editorMode
+      ? { kind: 'terraform', terraformMode: this.selectedTerraformMode }
+      : { kind: 'inspect' };
+    this.activeCategory = null;
+    this.roadElev = 0;
+    this.overlay = 'none';
+    this.autoOverlay = null;
+    this.drawer = 'none';
+    this.overlayMenuOpen = false;
+    this.hudHidden = false;
+    this.selectedBuildingId = null;
+    this.selectedIntersection = null;
+    this.followedVehicle = null;
+    this.transitStops = [];
+    this.selectedDistrictId = game.state.districts[0]?.id ?? null;
+    this.starterGuideDismissed = editorMode;
+    this.utilityCrisisDismissedPower = false;
+    this.utilityCrisisDismissedWater = false;
+    this.hoveredCell = null;
+    this.preview = null;
+    this.weatherPreview = null;
+    this.photoFlashText = null;
+    if (this.milestoneTimer !== null) {
+      clearTimeout(this.milestoneTimer);
+      this.milestoneTimer = null;
+    }
+    if (this.photoFlashTimer !== null) {
+      clearTimeout(this.photoFlashTimer);
+      this.photoFlashTimer = null;
+    }
+    this.milestoneBanner = null;
+    this.toasts = [];
+    this.dayHour = 10.5;
+    this.dayTimeMode = 'cycle';
+    this.dayAccum = 0;
+    this.popDelta = 0;
+    this.approxZoom = 0.92;
+    this.lastAmbienceUpdateMs = 0;
+    this.lastFollowSyncMs = 0;
+    this.lastKnownPop = game.state.pop;
+    this.lastKnownMilestone = game.state.milestoneIdx;
+    this.lastKnownDisasterTick = game.state.activeDisaster?.startedTick ?? -1;
+    this.lastAutoSaveYear = game.state.date.y;
+    this.lastAutoSaveMonth = game.state.date.m;
+    this.resetGestureState();
+
+    if (ctl.app) {
+      const renderer = new ModernRenderer(ctl.app, game);
+      this.renderer = renderer;
+      renderer.mount();
+      renderer.setDayTime(this.dayHour);
+      renderer.setWeatherPreview?.(null);
+      const anchor = game.state.externals.starterAnchor;
+      renderer.centerOnTile(anchor.x, anchor.y);
+      renderer.markDirty();
+      this.installInputListeners(ctl.app.canvas);
+    }
+
+    this.soundUnsub = modernSound.subscribe(() => this.emit());
+    ctl.enterModernMode();
+    modernSound.unlock();
+    modernSound.startAmbience(this.computeAmbienceParams());
+    this.installFirstGestureAudio();
+    this.startLoop();
+    this.emit();
+  }
+
+  unmount(): void {
+    this.stopLoop();
+    this.cleanupInput?.();
+    this.cleanupInput = null;
+    this.firstGestureCleanup?.();
+    this.firstGestureCleanup = null;
+    this.soundUnsub?.();
+    this.soundUnsub = null;
+    modernSound.stopAmbience();
+    this.resetGestureState();
+
+    if (this.renderer) {
+      this.renderer.setPreview(null);
+      this.renderer.setWeatherPreview?.(null);
+      this.renderer.followVehicle?.(null);
+      this.renderer.setUndergroundMode(false);
+      this.renderer.setTileBuyMode(false);
+      this.renderer.unmount();
+      this.renderer = null;
+    }
+    if (this.milestoneTimer !== null) {
+      clearTimeout(this.milestoneTimer);
+      this.milestoneTimer = null;
+    }
+    if (this.photoFlashTimer !== null) {
+      clearTimeout(this.photoFlashTimer);
+      this.photoFlashTimer = null;
+    }
+    this.game = null;
+    this.mapEditorMode = false;
+    this.editorMapId = null;
+    this.selectedBuildingId = null;
+    this.selectedIntersection = null;
+    this.followedVehicle = null;
+    this.weatherPreview = null;
+    this.photoFlashText = null;
+    this.transitStops = [];
+    this.selectedDistrictId = null;
+    this.starterGuideDismissed = false;
+    this.utilityCrisisDismissedPower = false;
+    this.utilityCrisisDismissedWater = false;
+    this.preview = null;
+    this.milestoneBanner = null;
+    this.drawer = 'none';
+    this.overlayMenuOpen = false;
+    this.activeCategory = null;
+    this.roadElev = 0;
+    this.hudHidden = false;
+  }
+
+  exitToMenu(): void {
+    if (this.game && !this.mapEditorMode) {
+      this.game.save();
+    }
+    modernSound.play('click');
+    ctl.exitModernToMenu();
+  }
+
+  // --- Simülasyon & Çizim Döngüsü ---
+
+  private startLoop(): void {
+    this.stopLoop();
+    this.lastFrameMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const step = (nowMs: number) => {
+      this.rafId = requestAnimationFrame(step);
+      this.frame(nowMs);
+    };
+    this.rafId = requestAnimationFrame(step);
+  }
+
+  private stopLoop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private frame(nowMs: number): void {
+    if (!this.game || ctl.screen !== 'modern') return;
+    const rawDt = (nowMs - this.lastFrameMs) / 1000;
+    this.lastFrameMs = nowMs;
+    const dt = Math.min(0.1, Math.max(0.001, Number.isFinite(rawDt) ? rawDt : 0.016));
+
+    const s = this.game.state;
+    let simStepped = false;
+
+    if (!s.paused && s.speed > 0) {
+      const rate = DAYS_PER_SEC[s.speed] ?? 1.25;
+      this.dayAccum += dt * rate;
+      let steps = 0;
+      const prevPopBefore = s.pop;
+
+      while (this.dayAccum >= 1 && steps < 4) {
+        this.dayAccum -= 1;
+        this.game.stepDay();
+        steps++;
+        simStepped = true;
+
+        // Yeni kilometre taşı kutlaması (yalnızca nüfus eşiğine gerçekten ulaşıldığında)
+        if (s.milestoneIdx > this.lastKnownMilestone) {
+          this.lastKnownMilestone = s.milestoneIdx;
+          const ms = MODERN_MILESTONES[s.milestoneIdx];
+          if (ms && s.pop >= ms.pop) {
+            modernSound.play('milestone');
+            this.milestoneBanner = {
+              index: ms.index,
+              name: ms.name,
+              pop: ms.pop,
+              grant: ms.grant,
+              tileGrants: ms.tileGrants,
+              summary: ms.summary,
+            };
+            if (this.milestoneTimer !== null) {
+              clearTimeout(this.milestoneTimer);
+            }
+            const shownIndex = ms.index;
+            this.milestoneTimer = setTimeout(() => {
+              if (this.milestoneBanner?.index === shownIndex) {
+                this.milestoneBanner = null;
+                this.emit();
+              }
+              this.milestoneTimer = null;
+            }, 10_000);
+            this.saveCity(true);
+          }
+        }
+
+        // Yeni rastgele afet başladıysa sesli uyar
+        if (s.activeDisaster && s.activeDisaster.startedTick !== this.lastKnownDisasterTick) {
+          this.lastKnownDisasterTick = s.activeDisaster.startedTick;
+          modernSound.play('disaster');
+        }
+
+        // Her 6 ayda bir otomatik kayıt
+        if (
+          !this.mapEditorMode &&
+          s.date.d === 1 &&
+          (s.date.y !== this.lastAutoSaveYear || Math.abs(s.date.m - this.lastAutoSaveMonth) >= 6)
+        ) {
+          this.lastAutoSaveYear = s.date.y;
+          this.lastAutoSaveMonth = s.date.m;
+          this.saveCity(true);
+        }
+      }
+
+      if (simStepped) {
+        if (s.date.d === 1) {
+          this.popDelta = s.pop - this.lastKnownPop;
+          this.lastKnownPop = s.pop;
+        } else if (s.pop !== prevPopBefore) {
+          this.popDelta = s.pop - this.lastKnownPop;
+        }
+        // Elektrik veya su/kanalizasyon krizi çözüldüyse geçici kapatma bayrağını sıfırla
+        if (s.powerUseMW <= 0 || s.powerProdMW >= s.powerUseMW) {
+          this.utilityCrisisDismissedPower = false;
+        }
+        const waterOk =
+          s.waterUseM3 <= 0 || (s.waterProdM3 >= s.waterUseM3 && s.waterProdM3 / s.waterUseM3 >= 0.95);
+        const sewageOk =
+          s.sewageUseM3 <= 0 || (s.sewageCapM3 >= s.sewageUseM3 && s.sewageCapM3 / s.sewageUseM3 >= 0.95);
+        if (waterOk && sewageOk) {
+          this.utilityCrisisDismissedWater = false;
+        }
+      }
+
+      if (this.dayTimeMode === 'cycle') {
+        this.dayHour = (this.dayHour + dt * 0.22 * s.speed) % 24;
+        this.renderer?.setDayTime(this.dayHour);
+      }
+    }
+
+    if (simStepped) {
+      this.renderer?.markDirty();
+    }
+    this.renderer?.update(dt);
+
+    // Ortam ses peyzajını her ~0,5 sn'de bir güncelle
+    if (nowMs - this.lastAmbienceUpdateMs >= 500) {
+      this.lastAmbienceUpdateMs = nowMs;
+      this.sampleApproxZoom();
+      modernSound.updateAmbience(this.computeAmbienceParams());
+    }
+
+    // Araç takip kartını ~180 ms'de bir güncel hız/konumla senkronize et
+    if (this.followedVehicle !== null && nowMs - this.lastFollowSyncMs >= 180) {
+      this.lastFollowSyncMs = nowMs;
+      const live = this.renderer?.getFollowedVehicle?.() ?? null;
+      if (!live) {
+        this.followedVehicle = null;
+        this.emit();
+      } else {
+        this.followedVehicle = live;
+        this.emitThrottled();
+      }
+    }
+
+    if (simStepped) {
+      this.emitThrottled();
+    }
+  }
+
+  // --- Hız, Saat, Ses, Hava, Fotoğraf, Afet, Takip, Geri Al, Çekmece, Katman Kontrolleri ---
+
+  setSpeed(speed: 0 | 1 | 2 | 3): void {
+    if (!this.game) return;
+    modernSound.play('click');
+    this.game.setSpeed(speed);
+    this.emit();
+  }
+
+  togglePause(): void {
+    if (!this.game) return;
+    modernSound.play('click');
+    this.game.togglePause();
+    this.emit();
+  }
+
+  setDayTimeMode(mode: ModernDayTimeMode): void {
+    modernSound.play('click');
+    this.dayTimeMode = mode;
+    if (mode === 'morning') this.dayHour = 6.75;
+    else if (mode === 'noon') this.dayHour = 13.0;
+    else if (mode === 'sunset') this.dayHour = 18.6;
+    else if (mode === 'night') this.dayHour = 22.5;
+    this.renderer?.setDayTime(this.dayHour);
+    modernSound.updateAmbience(this.computeAmbienceParams());
+    this.emit();
+  }
+
+  setDayHour(hour: number): void {
+    this.dayHour = ((hour % 24) + 24) % 24;
+    this.renderer?.setDayTime(this.dayHour);
+    modernSound.updateAmbience(this.computeAmbienceParams());
+    this.emit();
+  }
+
+  getAudioSettings(): ModernAudioSettings {
+    return modernSound.getSettings();
+  }
+
+  setMasterVolume(v: number): void {
+    modernSound.unlock();
+    modernSound.setMasterVolume(v);
+    this.emit();
+  }
+
+  setAmbientVolume(v: number): void {
+    modernSound.unlock();
+    modernSound.setAmbientVolume(v);
+    this.emit();
+  }
+
+  setSfxVolume(v: number): void {
+    modernSound.unlock();
+    modernSound.setSfxVolume(v);
+    this.emit();
+  }
+
+  setMuted(m: boolean): void {
+    modernSound.setMuted(m);
+    if (!m) {
+      modernSound.unlock();
+      modernSound.play('click');
+    }
+    this.emit();
+  }
+
+  toggleMute(): void {
+    const muted = modernSound.toggleMute();
+    if (!muted) {
+      modernSound.unlock();
+      modernSound.play('click');
+    }
+    this.emit();
+  }
+
+  setWeatherCondition(cond: ModernWeatherCondition | 'auto'): void {
+    if (!this.game) return;
+    const res = this.game.setWeatherCondition(cond);
+    if (res.ok) {
+      modernSound.play('click');
+      this.weatherPreview = null;
+      this.renderer?.setWeatherPreview?.(null);
+      this.renderer?.markDirty();
+      modernSound.updateAmbience(this.computeAmbienceParams());
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Hava durumu güncellenemedi.', 'err');
+    }
+    this.emit();
+  }
+
+  setPhotoWeatherPreview(cond: ModernWeatherCondition | null): void {
+    modernSound.play('click');
+    this.weatherPreview = cond;
+    this.renderer?.setWeatherPreview?.(cond);
+    this.renderer?.markDirty();
+    modernSound.updateAmbience(this.computeAmbienceParams());
+    this.emit();
+  }
+
+  toggleHudHidden(): void {
+    this.hudHidden = !this.hudHidden;
+    if (this.hudHidden) {
+      modernSound.play('photo');
+    } else {
+      modernSound.play('click');
+      if (this.weatherPreview !== null) {
+        this.weatherPreview = null;
+        this.renderer?.setWeatherPreview?.(null);
+        modernSound.updateAmbience(this.computeAmbienceParams());
+      }
+      this.photoFlashText = null;
+    }
+    this.emit();
+  }
+
+  capturePhotoPng(): void {
+    modernSound.play('photo');
+    try {
+      const app = ctl.app;
+      if (!app?.canvas) {
+        this.toast('Ekran görüntüsü alınamadı (tuval hazır değil).', 'err');
+        return;
+      }
+      try {
+        app.renderer.render(app.stage);
+      } catch {
+        // mevcut kareyle devam et
+      }
+      const dataUrl = app.canvas.toDataURL('image/png');
+      const citySlug = (this.game?.state.cityName ?? 'serbest-sehir')
+        .toLowerCase()
+        .replace(/[^a-z0-9ğüşöçı]+/gi, '-')
+        .replace(/^-+|-+$/g, '') || 'sehir';
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = `serbest-sehir-${citySlug}-${Date.now()}.png`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+
+      this.photoFlashText = '📸 PNG indirildi!';
+      if (this.photoFlashTimer !== null) clearTimeout(this.photoFlashTimer);
+      this.photoFlashTimer = setTimeout(() => {
+        this.photoFlashText = null;
+        this.photoFlashTimer = null;
+        this.emit();
+      }, 2400);
+      this.emit();
+    } catch {
+      modernSound.play('error');
+      this.toast('PNG görüntüsü oluşturulamadı.', 'err');
+    }
+  }
+
+  triggerDisaster(kind: ModernDisasterKind): void {
+    if (!this.game) return;
+    const res = this.game.triggerDisaster(kind);
+    if (res.ok) {
+      const dis = this.game.state.activeDisaster;
+      if (dis) {
+        this.lastKnownDisasterTick = dis.startedTick;
+      }
+      modernSound.play('disaster');
+      this.renderer?.markDirty();
+      modernSound.updateAmbience(this.computeAmbienceParams());
+      this.toast(`⚠ Afet başladı: ${dis?.name ?? kind}`, 'warn');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Afet tetiklenemedi.', 'err');
+    }
+    this.emit();
+  }
+
+  focusActiveDisaster(): void {
+    const dis = this.game?.state.activeDisaster;
+    if (!dis || !this.renderer) return;
+    modernSound.play('click');
+    this.renderer.centerOnTile(dis.centerX, dis.centerY);
+  }
+
+  followVehicle(v: ModernFollowedVehicle): void {
+    this.renderer?.followVehicle?.(v.id);
+    this.followedVehicle = v;
+    this.selectedBuildingId = null;
+    this.selectedIntersection = null;
+    this.renderer?.setSelectedBuildingId(null);
+    modernSound.play('click');
+    this.emit();
+  }
+
+  followRandomVehicle(): void {
+    if (!this.renderer?.followRandomVehicle) {
+      modernSound.play('error');
+      this.toast('Araç takip kamerası kullanılamıyor.', 'warn');
+      return;
+    }
+    const v = this.renderer.followRandomVehicle();
+    if (v) {
+      this.followedVehicle = v;
+      this.selectedBuildingId = null;
+      this.selectedIntersection = null;
+      this.renderer.setSelectedBuildingId(null);
+      modernSound.play('click');
+    } else {
+      modernSound.play('error');
+      this.toast('Şehirde takip edilecek aktif araç henüz yok. Önce yol ve imar kurun.', 'warn');
+    }
+    this.emit();
+  }
+
+  stopFollowingVehicle(): void {
+    this.renderer?.followVehicle?.(null);
+    this.followedVehicle = null;
+    modernSound.play('click');
+    this.emit();
+  }
+
+  canUndo(): boolean {
+    return this.game?.canUndo() ?? false;
+  }
+
+  undoLastAction(): void {
+    if (!this.game) return;
+    const res = this.game.undoLastAction();
+    if (res.ok) {
+      modernSound.play('undo');
+      this.renderer?.markDirty();
+      if (this.hoveredCell) {
+        this.updateHoverPreview(this.hoveredCell);
+      }
+      this.toast('Son işlem geri alındı.', 'info');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Geri alınacak işlem bulunmuyor.', 'warn');
+    }
+    this.emit();
+  }
+
+  setDrawer(drawer: ModernDrawer): void {
+    modernSound.play('tab');
+    this.drawer = this.drawer === drawer ? 'none' : drawer;
+    this.overlayMenuOpen = false;
+    this.emit();
+  }
+
+  toggleOverlayMenu(open?: boolean): void {
+    modernSound.play('tab');
+    this.overlayMenuOpen = open ?? !this.overlayMenuOpen;
+    this.emit();
+  }
+
+  setOverlay(overlay: ModernOverlay): void {
+    modernSound.play('tab');
+    this.overlay = overlay;
+    this.autoOverlay = null;
+    this.renderer?.setOverlay(overlay);
+    this.syncRendererModes();
+    this.emit();
+  }
+
+  setTaxRate(zone: ModernTaxZoneKey, pct: number): void {
+    if (!this.game) return;
+    this.game.setTaxRate(zone, pct);
+    this.emit();
+  }
+
+  setZoneTax(zone: ModernDetailedTaxZoneKey, rate: number): void {
+    if (!this.game) return;
+    this.game.setZoneTax(zone, rate);
+    this.emit();
+  }
+
+  setServiceBudget(key: ModernServiceBudgetKey, pct: number): void {
+    if (!this.game) return;
+    this.game.setServiceBudget(key, pct);
+    this.renderer?.markDirty();
+    this.emit();
+  }
+
+  takeLoan(loanId: ModernLoanId): void {
+    if (!this.game) return;
+    const res = this.game.takeLoan(loanId);
+    if (res.ok) {
+      modernSound.play('milestone');
+      this.toast('Belediye kredisi hesaba aktarıldı.', 'ok');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Kredi kullanılamadı.', 'err');
+    }
+    this.emit();
+  }
+
+  repayLoan(loanId: ModernLoanId): void {
+    if (!this.game) return;
+    const res = this.game.repayLoan(loanId);
+    if (res.ok) {
+      modernSound.play('milestone');
+      this.toast(`Kredi erken kapatıldı (−₵${res.cost.toLocaleString('tr-TR')}).`, 'ok');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Kredi kapatılamadı.', 'err');
+    }
+    this.emit();
+  }
+
+  // --- Toplu Taşıma Hatları ---
+
+  selectTransitLineTool(kind: ModernTransitKind): void {
+    modernSound.play('click');
+    this.activeCategory = 'transit';
+    this.transitStops = [];
+    this.setTool({ kind: 'transit_line', transitKind: kind });
+  }
+
+  undoTransitStop(): void {
+    if (this.transitStops.length === 0) return;
+    modernSound.play('undo');
+    this.transitStops.pop();
+    if (this.hoveredCell) {
+      this.updateHoverPreview(this.hoveredCell);
+    } else {
+      this.setLivePreview(null);
+    }
+    this.emit();
+  }
+
+  cancelTransitLine(): void {
+    modernSound.play('click');
+    this.transitStops = [];
+    if (this.hoveredCell) {
+      this.updateHoverPreview(this.hoveredCell);
+    } else {
+      this.setLivePreview(null);
+    }
+    this.emit();
+  }
+
+  finishTransitLine(): void {
+    if (!this.game || this.tool.kind !== 'transit_line') return;
+    const kind = this.tool.transitKind ?? 'bus';
+    if (this.transitStops.length < 2) {
+      modernSound.play('error');
+      this.toast('Hattı bitirmek için haritada en az 2 durak seçin.', 'warn');
+      return;
+    }
+    const res = this.game.createTransitLine(kind, this.transitStops);
+    if (res.ok) {
+      modernSound.play('transit');
+      this.transitStops = [];
+      this.renderer?.markDirty();
+      this.toast(
+        `${TRANSIT_KIND_NAMES[kind]} kuruldu (${res.count ?? 0} durak · −₵${res.cost.toLocaleString('tr-TR')}).`,
+        'ok',
+      );
+      if (this.hoveredCell) {
+        this.updateHoverPreview(this.hoveredCell);
+      } else {
+        this.setLivePreview(null);
+      }
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Toplu taşıma hattı kurulamadı.', 'err');
+    }
+    this.emit();
+  }
+
+  deleteTransitLine(id: number): void {
+    if (!this.game) return;
+    const res = this.game.deleteTransitLine(id);
+    if (res.ok) {
+      modernSound.play('bulldoze');
+      this.renderer?.markDirty();
+      this.toast('Toplu taşıma hattı kaldırıldı.', 'info');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Hat kaldırılamadı.', 'err');
+    }
+    this.emit();
+  }
+
+  focusTransitLine(line: ModernTransitLine): void {
+    if (!this.renderer || line.stops.length === 0) return;
+    modernSound.play('click');
+    const st = line.stops[0];
+    this.renderer.centerOnTile(st.x, st.y);
+  }
+
+  focusTransferHub(x: number, y: number): void {
+    if (!this.renderer) return;
+    modernSound.play('click');
+    this.renderer.centerOnTile(x, y);
+  }
+
+  // --- Mahalleler, Uzmanlaşmalar & Politikalar ---
+
+  createDistrict(name?: string): void {
+    if (!this.game) return;
+    const res = this.game.createDistrict(name);
+    if (res.ok && res.districtId !== undefined) {
+      modernSound.play('click');
+      this.selectedDistrictId = res.districtId;
+      this.activeCategory = null;
+      this.setTool({ kind: 'district', districtId: res.districtId });
+      this.renderer?.markDirty();
+      this.toast('Yeni mahalle oluşturuldu — haritada sürükleyerek boyayın.', 'ok');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Mahalle oluşturulamadı.', 'err');
+    }
+    this.emit();
+  }
+
+  selectDistrictToPaint(districtId: number): void {
+    modernSound.play('click');
+    if (districtId > 0) {
+      this.selectedDistrictId = districtId;
+    }
+    this.activeCategory = null;
+    this.setTool({ kind: 'district', districtId });
+  }
+
+  setDistrictBrushSize(size: number): void {
+    modernSound.play('click');
+    this.districtBrushSize = Math.max(2, Math.min(8, Math.round(size)));
+    if (this.hoveredCell && this.tool.kind === 'district') {
+      this.updateHoverPreview(this.hoveredCell);
+    }
+    this.emit();
+  }
+
+  renameDistrict(districtId: number, name: string): void {
+    if (!this.game) return;
+    const res = this.game.renameDistrict(districtId, name);
+    if (res.ok) {
+      modernSound.play('click');
+      this.renderer?.markDirty();
+      this.toast('Mahalle adı güncellendi.', 'ok');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Mahalle adı değiştirilemedi.', 'err');
+    }
+    this.emit();
+  }
+
+  toggleDistrictPolicy(districtId: number, policyId: ModernPolicyId): void {
+    if (!this.game) return;
+    const res = this.game.toggleDistrictPolicy(districtId, policyId);
+    if (res.ok) {
+      modernSound.play('click');
+      this.renderer?.markDirty();
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Politika güncellenemedi.', 'err');
+    }
+    this.emit();
+  }
+
+  setDistrictSpecialization(districtId: number, spec: ModernDistrictSpecialization): void {
+    if (!this.game) return;
+    const res = this.game.setDistrictSpecialization(districtId, spec);
+    if (res.ok) {
+      modernSound.play('click');
+      this.renderer?.markDirty();
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Mahalle uzmanlaşması değiştirilemedi.', 'err');
+    }
+    this.emit();
+  }
+
+  deleteDistrict(districtId: number): void {
+    if (!this.game) return;
+    const res = this.game.deleteDistrict(districtId);
+    if (res.ok) {
+      modernSound.play('bulldoze');
+      if (this.selectedDistrictId === districtId) {
+        this.selectedDistrictId = this.game.state.districts[0]?.id ?? null;
+      }
+      if (this.tool.kind === 'district' && this.tool.districtId === districtId) {
+        this.setTool({ kind: 'inspect' });
+      }
+      this.renderer?.markDirty();
+      this.toast('Mahalle silindi.', 'info');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Mahalle silinemedi.', 'err');
+    }
+    this.emit();
+  }
+
+  focusDistrict(d: ModernDistrict): void {
+    if (!this.renderer) return;
+    modernSound.play('click');
+    this.selectedDistrictId = d.id;
+    this.renderer.centerOnTile(d.centerX, d.centerY);
+    this.emit();
+  }
+
+  // --- Kavşak Düzenleyici ---
+
+  getRoadNeighborCount(x: number, y: number): number {
+    if (!this.game || !this.game.isCellInBounds(x, y)) return 0;
+    const { w, h, road } = this.game.state.grid;
+    if (road[y * w + x] === 0) return 0;
+    let count = 0;
+    if (x > 0 && road[y * w + (x - 1)] > 0) count++;
+    if (x + 1 < w && road[y * w + (x + 1)] > 0) count++;
+    if (y > 0 && road[(y - 1) * w + x] > 0) count++;
+    if (y + 1 < h && road[(y + 1) * w + x] > 0) count++;
+    return count;
+  }
+
+  isRoadIntersection(x: number, y: number): boolean {
+    return this.getRoadNeighborCount(x, y) >= 3;
+  }
+
+  setIntersectionConfig(x: number, y: number, cfg: ModernIntersectionConfig): void {
+    if (!this.game) return;
+    const res = this.game.setIntersectionConfig(x, y, cfg);
+    if (res.ok) {
+      modernSound.play(res.cost > 0 ? 'road' : 'click');
+      this.renderer?.markDirty();
+      if (res.cost > 0) {
+        this.toast(`Dönel kavşak kuruldu (−₵${res.cost.toLocaleString('tr-TR')}).`, 'ok');
+      }
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Kavşak ayarı uygulanamadı.', 'err');
+    }
+    this.emit();
+  }
+
+  clearSelectedIntersection(): void {
+    this.selectedIntersection = null;
+    this.emit();
+  }
+
+  demolishSelectedBuilding(): void {
+    const b = this.selectedBuilding;
+    if (!this.game || !b) return;
+    const res = this.game.bulldozeCells([{ x: b.x, y: b.y }]);
+    if (res.ok) {
+      modernSound.play('bulldoze');
+      this.selectedBuildingId = null;
+      this.renderer?.setSelectedBuildingId(null);
+      this.renderer?.markDirty();
+      this.toast('Yapı yıkıldı.', 'info');
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Yapı yıkılamadı.', 'err');
+    }
+    this.emit();
+  }
+
+  focusBuilding(b: ModernBuilding): void {
+    modernSound.play('click');
+    this.selectedBuildingId = b.id;
+    this.renderer?.setSelectedBuildingId(b.id);
+    this.renderer?.centerOnTile(b.x + b.w * 0.5, b.y + b.h * 0.5);
+    this.emit();
+  }
+
+  focusCitizenPost(post: ModernCitizenPost): void {
+    if (!this.game || !this.renderer) return;
+    modernSound.play('click');
+    const s = this.game.state;
+    const lower = post.text.toLocaleLowerCase('tr-TR');
+    let target: ModernBuilding | undefined;
+    let desiredOverlay: ModernOverlay | null = null;
+
+    const isPowerPost =
+      lower.includes('elektrik') || lower.includes('santral') || lower.includes('enerji');
+    const isSewagePost =
+      lower.includes('kanalizasyon') || lower.includes('arıtma') || lower.includes('deşarj');
+    const isWaterPost =
+      lower.includes('musluk') ||
+      lower.includes('boru') ||
+      /\bsu\b|\bsuyu\b|\bsusuz/.test(lower);
+
+    if (isPowerPost) {
+      target =
+        s.buildings.find((b) => b.alerts.includes('no_power')) ??
+        s.buildings.find((b) => BUILDING_CATALOG[b.defId]?.category === 'power');
+      if (post.mood !== 'happy') desiredOverlay = 'power';
+    } else if (isSewagePost) {
+      target =
+        s.buildings.find((b) => b.alerts.includes('no_sewage')) ??
+        s.buildings.find((b) => BUILDING_CATALOG[b.defId]?.category === 'sewage');
+      if (post.mood !== 'happy') desiredOverlay = 'water';
+    } else if (isWaterPost) {
+      target =
+        s.buildings.find((b) => b.alerts.includes('no_water')) ??
+        s.buildings.find((b) => BUILDING_CATALOG[b.defId]?.category === 'water');
+      if (post.mood !== 'happy') desiredOverlay = 'water';
+    } else if (lower.includes('vergi')) {
+      target = s.buildings.find((b) => b.alerts.includes('high_tax'));
+    }
+
+    if (desiredOverlay !== null) {
+      this.overlay = desiredOverlay;
+      this.autoOverlay = null;
+      this.renderer.setOverlay(desiredOverlay);
+      this.syncRendererModes();
+    }
+
+    if (!target && s.buildings.length > 0) {
+      target = s.buildings[post.id % s.buildings.length];
+    }
+
+    if (target) {
+      this.selectedBuildingId = target.id;
+      this.renderer.setSelectedBuildingId(target.id);
+      this.renderer.centerOnTile(target.x + target.w * 0.5, target.y + target.h * 0.5);
+    } else {
+      const a = s.externals.starterAnchor;
+      this.renderer.centerOnTile(a.x, a.y);
+    }
+    this.emit();
+  }
+
+  // --- Araç ve Kategori Yönetimi ---
+
+  selectCategory(cat: ModernToolbarCategory): void {
+    modernSound.play('tab');
+    this.overlayMenuOpen = false;
+
+    if (cat === 'bulldoze') {
+      if (this.tool.kind === 'bulldoze') {
+        this.setTool({ kind: 'inspect' });
+        this.activeCategory = null;
+      } else {
+        this.activeCategory = 'bulldoze';
+        this.setTool({ kind: 'bulldoze' });
+      }
+      return;
+    }
+
+    if (this.activeCategory === cat) {
+      this.activeCategory = null;
+      this.setTool({ kind: 'inspect' });
+      return;
+    }
+
+    this.activeCategory = cat;
+    if (cat === 'roads') {
+      this.setTool({ kind: 'road', roadType: this.selectedRoadType, roadDrawMode: this.roadDrawMode });
+    } else if (cat === 'zones') {
+      this.setTool({ kind: 'zone', zoneType: this.selectedZoneType, zoneDrawMode: this.zoneDrawMode });
+    } else if (cat === 'power') {
+      this.setTool({ kind: 'building', buildingTypeId: 'wind_turbine' });
+    } else if (cat === 'water') {
+      this.setTool({ kind: 'pipe' });
+    } else if (cat === 'services') {
+      this.setTool({ kind: 'building', buildingTypeId: 'clinic' });
+    } else if (cat === 'park') {
+      this.setTool({ kind: 'building', buildingTypeId: 'city_park' });
+    } else if (cat === 'transit') {
+      this.setTool({ kind: 'building', buildingTypeId: 'bus_depot' });
+    } else if (cat === 'terraform') {
+      this.setTool({ kind: 'terraform', terraformMode: this.selectedTerraformMode });
+    }
+  }
+
+  selectTerraformMode(mode: ModernTerraformMode): void {
+    modernSound.play('click');
+    this.selectedTerraformMode = mode;
+    if (!this.mapEditorMode) {
+      this.activeCategory = 'terraform';
+    }
+    this.setTool({ kind: 'terraform', terraformMode: mode });
+  }
+
+  setTerraformBrushSize(size: 1 | 3 | 5): void {
+    modernSound.play('click');
+    this.terraformBrushSize = size;
+    if (this.hoveredCell && this.tool.kind === 'terraform') {
+      this.updateHoverPreview(this.hoveredCell);
+    }
+    this.emit();
+  }
+
+  selectRoadType(roadType: ModernRoadType): void {
+    modernSound.play('click');
+    this.selectedRoadType = roadType;
+    this.activeCategory = 'roads';
+    if (this.tool.kind === 'road_upgrade') {
+      this.setTool({ kind: 'road_upgrade', roadType });
+    } else {
+      this.setTool({ kind: 'road', roadType, roadDrawMode: this.roadDrawMode });
+    }
+  }
+
+  setRoadSubMode(mode: ModernRoadDrawMode | 'upgrade' | 'flip'): void {
+    modernSound.play('click');
+    this.activeCategory = 'roads';
+    if (mode === 'upgrade') {
+      this.setTool({ kind: 'road_upgrade', roadType: this.selectedRoadType });
+    } else if (mode === 'flip') {
+      this.setTool({ kind: 'road_flip' });
+    } else {
+      this.roadDrawMode = mode;
+      this.setTool({ kind: 'road', roadType: this.selectedRoadType, roadDrawMode: mode });
+    }
+  }
+
+  setRoadElev(elev: ModernRoadElevation): void {
+    const next: ModernRoadElevation = elev === 1 ? 1 : elev === 2 ? 2 : 0;
+    modernSound.play('click');
+    this.roadElev = next;
+    if (this.tool.kind !== 'road') {
+      if (!this.mapEditorMode) {
+        this.activeCategory = 'roads';
+      }
+      this.setTool({ kind: 'road', roadType: this.selectedRoadType, roadDrawMode: this.roadDrawMode });
+      return;
+    }
+    this.syncRendererModes();
+    if (this.hoveredCell) {
+      this.updateHoverPreview(this.hoveredCell);
+    }
+    this.emit();
+  }
+
+  selectZoneType(zoneType: ModernZoneType): void {
+    modernSound.play('click');
+    this.selectedZoneType = zoneType;
+    this.activeCategory = 'zones';
+    this.setTool({ kind: 'zone', zoneType, zoneDrawMode: this.zoneDrawMode });
+  }
+
+  setZoneSubMode(mode: ModernZoneDrawMode): void {
+    modernSound.play('click');
+    this.zoneDrawMode = mode;
+    this.activeCategory = 'zones';
+    this.setTool({ kind: 'zone', zoneType: this.selectedZoneType, zoneDrawMode: mode });
+  }
+
+  selectBuilding(buildingTypeId: string): void {
+    modernSound.play('click');
+    if (buildingTypeId === 'power_pylon') {
+      this.setTool({ kind: 'power_line' });
+      return;
+    }
+    this.setTool({ kind: 'building', buildingTypeId });
+  }
+
+  toggleTileBuyMode(): void {
+    modernSound.play('click');
+    if (this.tool.kind === 'tile_buy') {
+      this.setTool({ kind: 'inspect' });
+    } else {
+      this.activeCategory = null;
+      this.setTool({ kind: 'tile_buy' });
+    }
+  }
+
+  setTool(tool: ModernTool): void {
+    const prevKind = this.tool.kind;
+    const prevTransitKind = this.tool.transitKind;
+    this.tool = tool;
+    this.resetGestureState();
+    this.preview = null;
+    this.renderer?.setPreview(null);
+
+    if (tool.kind !== 'transit_line' || prevKind !== 'transit_line' || prevTransitKind !== tool.transitKind) {
+      this.transitStops = [];
+    }
+
+    if (tool.kind !== 'inspect') {
+      this.selectedBuildingId = null;
+      this.selectedIntersection = null;
+      this.renderer?.setSelectedBuildingId(null);
+    }
+
+    // Araç tabanlı otomatik yardımcı katman (kullanıcı elle bir katman seçmediyse)
+    const desiredAuto = this.computeAutoOverlay(tool);
+    if (desiredAuto !== null) {
+      if (this.overlay === 'none' || this.autoOverlay !== null) {
+        this.overlay = desiredAuto;
+        this.autoOverlay = desiredAuto;
+        this.renderer?.setOverlay(desiredAuto);
+      }
+    } else if (this.autoOverlay !== null && this.overlay === this.autoOverlay) {
+      this.overlay = 'none';
+      this.autoOverlay = null;
+      this.renderer?.setOverlay('none');
+    }
+
+    this.syncRendererModes();
+    if (this.hoveredCell) {
+      this.updateHoverPreview(this.hoveredCell);
+    }
+    this.emit();
+  }
+
+  private computeAutoOverlay(tool: ModernTool): ModernOverlay | null {
+    if (tool.kind === 'power_line') return 'power';
+    if (tool.kind === 'pipe') return 'water';
+    if (tool.kind === 'transit_line') {
+      return tool.transitKind === 'metro' ? null : 'traffic';
+    }
+    if (tool.kind === 'building' && tool.buildingTypeId) {
+      const def = BUILDING_CATALOG[tool.buildingTypeId];
+      if (!def) return null;
+      if (def.id === 'wind_turbine') return 'wind';
+      if (def.category === 'power') return 'power';
+      if (def.category === 'water' || def.category === 'sewage') return 'water';
+      if (def.category === 'health') return 'health';
+      if (def.category === 'fire') return 'fire';
+      if (def.category === 'police') return 'police';
+      if (def.category === 'education') return 'education';
+      if (def.category === 'park') return 'land_value';
+      if (def.category === 'transit') return 'traffic';
+    }
+    return null;
+  }
+
+  private syncRendererModes(): void {
+    if (!this.renderer) return;
+    const underground =
+      this.tool.kind === 'pipe' ||
+      this.overlay === 'water' ||
+      (this.tool.kind === 'transit_line' && this.tool.transitKind === 'metro') ||
+      (this.tool.kind === 'road' && this.roadElev === 2);
+    this.renderer.setUndergroundMode(underground);
+    this.renderer.setTileBuyMode(this.tool.kind === 'tile_buy');
+  }
+
+  private resetGestureState(): void {
+    this.dragging = false;
+    this.dragStart = null;
+    this.dragPath = [];
+    this.dragPathSeen.clear();
+    this.curvePoints = [];
+  }
+
+  // --- Klavye Kısayolları ---
+
+  handleKeyDown(e: KeyboardEvent): void {
+    if (ctl.screen !== 'modern' || !this.game) return;
+    if (
+      e.target instanceof HTMLInputElement ||
+      e.target instanceof HTMLTextAreaElement ||
+      e.target instanceof HTMLSelectElement
+    ) {
+      return;
+    }
+
+    const k = e.key.toLowerCase();
+
+    if ((e.ctrlKey || e.metaKey) && k === 's') {
+      e.preventDefault();
+      if (this.mapEditorMode) {
+        this.saveEditorMap();
+      } else {
+        this.saveCity(false);
+      }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === 'z') {
+      e.preventDefault();
+      this.undoLastAction();
+      return;
+    }
+
+    if (e.key === ' ' && !this.mapEditorMode) {
+      e.preventDefault();
+      this.togglePause();
+    } else if (e.key === '1' && !this.mapEditorMode) {
+      this.setSpeed(1);
+    } else if (e.key === '2' && !this.mapEditorMode) {
+      this.setSpeed(2);
+    } else if (e.key === '3' && !this.mapEditorMode) {
+      this.setSpeed(3);
+    } else if (k === 'b') {
+      if (this.mapEditorMode) {
+        modernSound.play('click');
+        this.setTool({ kind: 'bulldoze' });
+      } else {
+        this.selectCategory('bulldoze');
+      }
+    } else if (e.key === 'F9') {
+      e.preventDefault();
+      this.toggleHudHidden();
+    } else if (k === 'f' && !this.mapEditorMode) {
+      this.toggleHudHidden();
+    } else if (e.key === 'PageUp' && this.tool.kind === 'road') {
+      e.preventDefault();
+      const next = ((this.roadElev + 1) % 3) as ModernRoadElevation;
+      this.setRoadElev(next);
+    } else if (e.key === 'PageDown' && this.tool.kind === 'road') {
+      e.preventDefault();
+      const next = ((this.roadElev + 2) % 3) as ModernRoadElevation;
+      this.setRoadElev(next);
+    } else if (e.key === 'Enter' && this.tool.kind === 'transit_line' && this.transitStops.length >= 2) {
+      e.preventDefault();
+      this.finishTransitLine();
+    } else if (e.key === 'Escape') {
+      if (this.hudHidden) {
+        this.toggleHudHidden();
+      } else if (this.followedVehicle !== null) {
+        this.stopFollowingVehicle();
+      } else if (this.tool.kind === 'transit_line' && this.transitStops.length > 0) {
+        this.cancelTransitLine();
+      } else if (this.curvePoints.length > 0) {
+        this.curvePoints = [];
+        this.preview = null;
+        this.renderer?.setPreview(null);
+        modernSound.play('click');
+        this.emit();
+      } else if (this.overlayMenuOpen) {
+        this.toggleOverlayMenu(false);
+      } else if (!this.mapEditorMode && (this.tool.kind !== 'inspect' || this.activeCategory !== null)) {
+        this.activeCategory = null;
+        this.setTool({ kind: 'inspect' });
+        modernSound.play('click');
+      } else if (this.drawer !== 'none') {
+        this.drawer = 'none';
+        modernSound.play('click');
+        this.emit();
+      } else if (this.selectedBuildingId !== null || this.selectedIntersection !== null) {
+        this.selectedBuildingId = null;
+        this.selectedIntersection = null;
+        this.renderer?.setSelectedBuildingId(null);
+        modernSound.play('click');
+        this.emit();
+      } else if (this.overlay !== 'none') {
+        this.setOverlay('none');
+      }
+    }
+  }
+
+  // --- İşaretçi (Fare/Dokunmatik) Etkileşimi ---
+
+  private installInputListeners(canvas: HTMLCanvasElement): void {
+    this.cleanupInput?.();
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (!this.game || !this.renderer) return;
+      if (e.button === 2 && this.tool.kind === 'transit_line') {
+        this.rightClickStart = { x: e.clientX, y: e.clientY };
+        return;
+      }
+      if (e.button !== 0) return;
+      const cell = this.renderer.screenToGrid(e.clientX, e.clientY);
+      if (!cell) return;
+      const pt: GridPt = { x: cell.gx, y: cell.gy };
+      this.hoveredCell = pt;
+      this.renderer.setHoveredCell(pt.x, pt.y);
+
+      if (this.overlayMenuOpen) {
+        this.overlayMenuOpen = false;
+        this.emit();
+      }
+
+      this.handlePointerDown(pt, e.clientX, e.clientY);
+    };
+
+    const onCanvasMove = (e: PointerEvent) => {
+      if (this.dragging || !this.game || !this.renderer) return;
+      const cell = this.renderer.screenToGrid(e.clientX, e.clientY);
+      if (!cell) {
+        this.hoveredCell = null;
+        this.renderer.setHoveredCell(-1, -1);
+        this.preview = null;
+        this.renderer.setPreview(null);
+        return;
+      }
+      const pt: GridPt = { x: cell.gx, y: cell.gy };
+      if (this.hoveredCell && this.hoveredCell.x === pt.x && this.hoveredCell.y === pt.y) return;
+      this.hoveredCell = pt;
+      this.renderer.setHoveredCell(pt.x, pt.y);
+      this.updateHoverPreview(pt);
+    };
+
+    const onWindowMove = (e: PointerEvent) => {
+      if (!this.dragging || !this.game || !this.renderer) return;
+      const cell = this.renderer.screenToGrid(e.clientX, e.clientY);
+      if (!cell) return;
+      const pt: GridPt = { x: cell.gx, y: cell.gy };
+      if (this.hoveredCell && this.hoveredCell.x === pt.x && this.hoveredCell.y === pt.y) return;
+      this.hoveredCell = pt;
+      this.renderer.setHoveredCell(pt.x, pt.y);
+      this.handlePointerDragMove(pt, e.shiftKey);
+    };
+
+    const onWindowUp = (e: PointerEvent) => {
+      if (e.button === 2 && this.rightClickStart) {
+        const start = this.rightClickStart;
+        this.rightClickStart = null;
+        if (
+          this.tool.kind === 'transit_line' &&
+          Math.hypot(e.clientX - start.x, e.clientY - start.y) < 6
+        ) {
+          if (this.transitStops.length >= 2) {
+            this.finishTransitLine();
+          } else if (this.transitStops.length === 1) {
+            this.undoTransitStop();
+          }
+        }
+        return;
+      }
+      if (!this.dragging || e.button !== 0) return;
+      const cell = this.renderer?.screenToGrid(e.clientX, e.clientY);
+      const pt: GridPt = cell ? { x: cell.gx, y: cell.gy } : (this.hoveredCell ?? this.dragStart ?? { x: 0, y: 0 });
+      this.handlePointerUp(pt, e.shiftKey);
+    };
+
+    const onCanvasLeave = () => {
+      if (this.dragging) return;
+      this.hoveredCell = null;
+      this.renderer?.setHoveredCell(-1, -1);
+      if (this.curvePoints.length === 0 && this.transitStops.length === 0) {
+        this.preview = null;
+        this.renderer?.setPreview(null);
+        this.emitThrottled();
+      }
+    };
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onCanvasMove);
+    canvas.addEventListener('pointerleave', onCanvasLeave);
+    window.addEventListener('pointermove', onWindowMove);
+    window.addEventListener('pointerup', onWindowUp);
+    window.addEventListener('pointercancel', onWindowUp);
+
+    this.cleanupInput = () => {
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onCanvasMove);
+      canvas.removeEventListener('pointerleave', onCanvasLeave);
+      window.removeEventListener('pointermove', onWindowMove);
+      window.removeEventListener('pointerup', onWindowUp);
+      window.removeEventListener('pointercancel', onWindowUp);
+    };
+  }
+
+  private handlePointerDown(pt: GridPt, clientX: number, clientY: number): void {
+    const g = this.game;
+    if (!g) return;
+
+    switch (this.tool.kind) {
+      case 'inspect': {
+        const hitVeh = this.renderer?.pickVehicleAtScreen?.(clientX, clientY) ?? null;
+        if (hitVeh) {
+          this.followVehicle(hitVeh);
+          return;
+        }
+        const b = g.getBuildingAt(pt.x, pt.y);
+        if (b) {
+          this.selectedBuildingId = b.id;
+          this.selectedIntersection = null;
+          this.renderer?.setSelectedBuildingId(b.id);
+          modernSound.play('click');
+        } else if (this.isRoadIntersection(pt.x, pt.y)) {
+          this.selectedBuildingId = null;
+          this.selectedIntersection = { x: pt.x, y: pt.y };
+          this.renderer?.setSelectedBuildingId(null);
+          modernSound.play('click');
+        } else {
+          this.selectedBuildingId = null;
+          this.selectedIntersection = null;
+          this.renderer?.setSelectedBuildingId(null);
+        }
+        this.emit();
+        return;
+      }
+
+      case 'transit_line': {
+        this.handleTransitStopClick(pt);
+        return;
+      }
+
+      case 'district': {
+        const districtId = this.tool.districtId ?? this.selectedDistrictId ?? 0;
+        this.dragging = true;
+        this.dragStart = pt;
+        this.dragPath = [];
+        this.dragPathSeen.clear();
+        this.appendBrushCells(pt, this.districtBrushSize);
+        this.setLivePreview(this.buildDistrictPreview(this.dragPath, districtId));
+        return;
+      }
+
+      case 'terraform': {
+        const mode = this.tool.terraformMode ?? this.selectedTerraformMode;
+        this.dragging = true;
+        this.dragStart = pt;
+        this.dragPath = [];
+        this.dragPathSeen.clear();
+        this.appendBrushCells(pt, this.terraformBrushSize);
+        this.setLivePreview(this.buildTerraformPreview(this.dragPath, mode));
+        return;
+      }
+
+      case 'building': {
+        const defId = this.tool.buildingTypeId;
+        if (!defId) return;
+        const def = BUILDING_CATALOG[defId];
+        if (!def) return;
+        const bx = pt.x - Math.floor(def.w / 2);
+        const by = pt.y - Math.floor(def.h / 2);
+        const res = g.placeBuilding(defId, bx, by);
+        if (res.ok) {
+          modernSound.play(def.category === 'transit' ? 'transit' : 'build');
+          this.renderer?.markDirty();
+          this.updateHoverPreview(pt);
+          this.emit();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Yapı yerleştirilemedi.', 'err');
+        }
+        return;
+      }
+
+      case 'tile_buy': {
+        const ts = g.state.grid.tileSize;
+        const tx = Math.floor(pt.x / ts);
+        const ty = Math.floor(pt.y / ts);
+        const res = g.buyMapTile(tx, ty);
+        if (res.ok) {
+          modernSound.play('milestone');
+          this.renderer?.markDirty();
+          this.toast(`Yeni harita karesi açıldı! (−${res.cost.toLocaleString('tr-TR')} ₵)`, 'ok');
+          this.updateHoverPreview(pt);
+          this.emit();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Harita karesi satın alınamadı.', 'err');
+        }
+        return;
+      }
+
+      case 'road': {
+        const mode = this.tool.roadDrawMode ?? this.roadDrawMode;
+        if (mode === 'curve') {
+          this.handleCurveClick(pt);
+          return;
+        }
+        this.dragging = true;
+        this.dragStart = pt;
+        this.dragPath = [pt];
+        this.dragPathSeen.clear();
+        this.dragPathSeen.add(`${pt.x},${pt.y}`);
+        this.setLivePreview(this.buildRoadPreview([pt], this.tool.roadType ?? this.selectedRoadType));
+        return;
+      }
+
+      case 'zone': {
+        const mode = this.tool.zoneDrawMode ?? this.zoneDrawMode;
+        const zType = this.tool.zoneType ?? this.selectedZoneType;
+        if (mode === 'fill') {
+          const cells = this.computeZoneFillCells(pt, zType);
+          const res = g.paintZoneCells(cells, zType);
+          if (res.ok) {
+            modernSound.play(zType === 'none' ? 'bulldoze' : 'zone');
+            this.renderer?.markDirty();
+            this.updateHoverPreview(pt);
+            this.emit();
+          } else {
+            modernSound.play('error');
+            this.toast(res.reason ?? 'İmar doldurulamadı.', 'err');
+          }
+          return;
+        }
+        this.dragging = true;
+        this.dragStart = pt;
+        this.dragPath = [];
+        this.dragPathSeen.clear();
+        if (mode === 'brush') {
+          this.appendBrushCells(pt, 2);
+          this.setLivePreview(this.buildZonePreview(this.dragPath, zType));
+        } else {
+          this.setLivePreview(this.buildZonePreview([pt], zType));
+        }
+        return;
+      }
+
+      case 'road_upgrade':
+      case 'road_flip':
+      case 'power_line':
+      case 'pipe':
+      case 'bulldoze': {
+        this.dragging = true;
+        this.dragStart = pt;
+        this.dragPath = [pt];
+        this.dragPathSeen.clear();
+        this.dragPathSeen.add(`${pt.x},${pt.y}`);
+        this.handlePointerDragMove(pt, false);
+        return;
+      }
+    }
+  }
+
+  private handleCurveClick(pt: GridPt): void {
+    const g = this.game;
+    if (!g) return;
+    const rType = this.tool.roadType ?? this.selectedRoadType;
+
+    if (this.curvePoints.length === 0) {
+      this.curvePoints = [pt];
+      modernSound.play('click');
+      this.setLivePreview(this.buildRoadPreview([pt], rType, null, 'Eğri (1/3): Büküm kontrol noktasını tıklayın'));
+      return;
+    }
+
+    if (this.curvePoints.length === 1) {
+      this.curvePoints.push(pt);
+      modernSound.play('click');
+      const cells = rasterLine4(this.curvePoints[0].x, this.curvePoints[0].y, pt.x, pt.y);
+      this.setLivePreview(this.buildRoadPreview(cells, rType, pt, 'Eğri (2/3): Bitiş noktasını tıklayın'));
+      return;
+    }
+
+    // 3. tık → eğriyi inşa et
+    const [p0, p1] = this.curvePoints;
+    const p2 = pt;
+    const cells = rasterQuadraticBezier(p0, p1, p2);
+    const res = g.placeRoadCells(cells, rType, { points: [p0, p1, p2], elev: this.roadElev }, this.roadElev);
+    this.curvePoints = [];
+    if (res.ok) {
+      modernSound.play('road');
+      this.renderer?.markDirty();
+      this.updateHoverPreview(pt);
+      this.emit();
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Eğri yol inşa edilemedi.', 'err');
+      this.updateHoverPreview(pt);
+    }
+  }
+
+  private appendBrushCells(center: GridPt, size: number): void {
+    const half = size === 2 ? 0 : Math.floor(size / 2);
+    for (let dy = 0; dy < size; dy++) {
+      for (let dx = 0; dx < size; dx++) {
+        const x = center.x + dx - half;
+        const y = center.y + dy - half;
+        const key = `${x},${y}`;
+        if (!this.dragPathSeen.has(key)) {
+          this.dragPathSeen.add(key);
+          this.dragPath.push({ x, y });
+        }
+      }
+    }
+  }
+
+  private appendPathSegment(pt: GridPt): void {
+    const prev = this.dragPath.length > 0 ? this.dragPath[this.dragPath.length - 1] : pt;
+    const seg = rasterLine4(prev.x, prev.y, pt.x, pt.y);
+    for (const c of seg) {
+      const key = `${c.x},${c.y}`;
+      if (!this.dragPathSeen.has(key)) {
+        this.dragPathSeen.add(key);
+        this.dragPath.push(c);
+      }
+    }
+  }
+
+  private snapAxisIfShift(start: GridPt, end: GridPt, shift: boolean): GridPt {
+    if (!shift) return end;
+    if (Math.abs(end.x - start.x) >= Math.abs(end.y - start.y)) {
+      return { x: end.x, y: start.y };
+    }
+    return { x: start.x, y: end.y };
+  }
+
+  private handlePointerDragMove(pt: GridPt, shift: boolean): void {
+    if (!this.dragStart) return;
+
+    switch (this.tool.kind) {
+      case 'road': {
+        const mode = this.tool.roadDrawMode ?? this.roadDrawMode;
+        const rType = this.tool.roadType ?? this.selectedRoadType;
+        if (mode === 'free') {
+          this.appendPathSegment(pt);
+          this.setLivePreview(this.buildRoadPreview(this.dragPath, rType));
+        } else {
+          const end = this.snapAxisIfShift(this.dragStart, pt, shift);
+          const cells = rasterLine4(this.dragStart.x, this.dragStart.y, end.x, end.y);
+          this.setLivePreview(this.buildRoadPreview(cells, rType));
+        }
+        return;
+      }
+
+      case 'road_upgrade': {
+        this.appendPathSegment(pt);
+        this.setLivePreview(this.buildUpgradePreview(this.dragPath, this.tool.roadType ?? this.selectedRoadType));
+        return;
+      }
+
+      case 'road_flip': {
+        this.appendPathSegment(pt);
+        this.setLivePreview(this.buildFlipPreview(this.dragPath));
+        return;
+      }
+
+      case 'zone': {
+        const mode = this.tool.zoneDrawMode ?? this.zoneDrawMode;
+        const zType = this.tool.zoneType ?? this.selectedZoneType;
+        if (mode === 'rect') {
+          const cells = rasterRect(this.dragStart, pt);
+          this.setLivePreview(this.buildZonePreview(cells, zType));
+        } else {
+          this.appendBrushCells(pt, 2);
+          this.setLivePreview(this.buildZonePreview(this.dragPath, zType));
+        }
+        return;
+      }
+
+      case 'power_line': {
+        const end = this.snapAxisIfShift(this.dragStart, pt, shift);
+        const cells = rasterLine4(this.dragStart.x, this.dragStart.y, end.x, end.y);
+        this.setLivePreview(this.buildPowerLinePreview(cells));
+        return;
+      }
+
+      case 'pipe': {
+        const end = this.snapAxisIfShift(this.dragStart, pt, shift);
+        const cells = rasterLine4(this.dragStart.x, this.dragStart.y, end.x, end.y);
+        this.setLivePreview(this.buildPipePreview(cells));
+        return;
+      }
+
+      case 'district': {
+        const districtId = this.tool.districtId ?? this.selectedDistrictId ?? 0;
+        this.appendBrushCells(pt, this.districtBrushSize);
+        this.setLivePreview(this.buildDistrictPreview(this.dragPath, districtId));
+        return;
+      }
+
+      case 'terraform': {
+        const mode = this.tool.terraformMode ?? this.selectedTerraformMode;
+        this.appendBrushCells(pt, this.terraformBrushSize);
+        this.setLivePreview(this.buildTerraformPreview(this.dragPath, mode));
+        return;
+      }
+
+      case 'bulldoze': {
+        this.appendPathSegment(pt);
+        this.setLivePreview(this.buildBulldozePreview(this.dragPath));
+        return;
+      }
+    }
+  }
+
+  private handlePointerUp(pt: GridPt, shift: boolean): void {
+    const g = this.game;
+    const start = this.dragStart;
+    this.dragging = false;
+    this.dragStart = null;
+    if (!g || !start) return;
+
+    switch (this.tool.kind) {
+      case 'road': {
+        const mode = this.tool.roadDrawMode ?? this.roadDrawMode;
+        const rType = this.tool.roadType ?? this.selectedRoadType;
+        let cells: GridPt[];
+        let points: GridPt[];
+        if (mode === 'free') {
+          this.appendPathSegment(pt);
+          cells = this.dragPath;
+          points = [start, pt];
+        } else {
+          const end = this.snapAxisIfShift(start, pt, shift);
+          cells = rasterLine4(start.x, start.y, end.x, end.y);
+          points = [start, end];
+        }
+        const res = g.placeRoadCells(cells, rType, { points, elev: this.roadElev }, this.roadElev);
+        if (res.ok) {
+          modernSound.play('road');
+          this.renderer?.markDirty();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Yol inşa edilemedi.', 'err');
+        }
+        break;
+      }
+
+      case 'road_upgrade': {
+        this.appendPathSegment(pt);
+        const rType = this.tool.roadType ?? this.selectedRoadType;
+        const res = g.upgradeRoadCells(this.dragPath, rType);
+        if (res.ok) {
+          modernSound.play('road');
+          this.renderer?.markDirty();
+          this.toast(`${res.count ?? 0} yol karosu yükseltildi (−${res.cost.toLocaleString('tr-TR')} ₵).`, 'ok');
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Yol yükseltilemedi.', 'err');
+        }
+        break;
+      }
+
+      case 'road_flip': {
+        this.appendPathSegment(pt);
+        const res = g.flipRoadDirection(this.dragPath);
+        if (res.ok) {
+          modernSound.play('click');
+          this.renderer?.markDirty();
+          this.toast(`${res.count ?? 0} tek yönlü yolun akış yönü çevrildi.`, 'ok');
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Yön çevrilemedi.', 'err');
+        }
+        break;
+      }
+
+      case 'zone': {
+        const mode = this.tool.zoneDrawMode ?? this.zoneDrawMode;
+        const zType = this.tool.zoneType ?? this.selectedZoneType;
+        const cells = mode === 'rect' ? rasterRect(start, pt) : this.dragPath;
+        const res = g.paintZoneCells(cells, zType);
+        if (res.ok) {
+          modernSound.play(zType === 'none' ? 'bulldoze' : 'zone');
+          this.renderer?.markDirty();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'İmar uygulanamadı.', 'err');
+        }
+        break;
+      }
+
+      case 'power_line': {
+        const end = this.snapAxisIfShift(start, pt, shift);
+        const cells = rasterLine4(start.x, start.y, end.x, end.y);
+        const res = g.placePowerLine(cells);
+        if (res.ok) {
+          modernSound.play('power');
+          this.renderer?.markDirty();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Elektrik hattı çekilemedi.', 'err');
+        }
+        break;
+      }
+
+      case 'pipe': {
+        const end = this.snapAxisIfShift(start, pt, shift);
+        const cells = rasterLine4(start.x, start.y, end.x, end.y);
+        const res = g.placePipeLine(cells);
+        if (res.ok) {
+          modernSound.play('pipe');
+          this.renderer?.markDirty();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Su/kanalizasyon borusu döşenemedi.', 'err');
+        }
+        break;
+      }
+
+      case 'district': {
+        const districtId = this.tool.districtId ?? this.selectedDistrictId ?? 0;
+        const res = g.paintDistrictCells(districtId, this.dragPath);
+        if (res.ok) {
+          modernSound.play(districtId === 0 ? 'bulldoze' : 'zone');
+          this.renderer?.markDirty();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Mahalle alanı boyanamadı.', 'err');
+        }
+        break;
+      }
+
+      case 'terraform': {
+        const mode = this.tool.terraformMode ?? this.selectedTerraformMode;
+        const res = g.terraformCells(mode, this.dragPath);
+        if (res.ok) {
+          modernSound.play(mode === 'clear_trees' ? 'bulldoze' : 'build');
+          this.renderer?.markDirty();
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Arazi düzenlenemedi.', 'err');
+        }
+        break;
+      }
+
+      case 'bulldoze': {
+        this.appendPathSegment(pt);
+        const res = g.bulldozeCells(this.dragPath);
+        if (res.ok) {
+          modernSound.play('bulldoze');
+          this.renderer?.markDirty();
+          if (
+            this.selectedBuildingId !== null &&
+            !g.state.buildings.some((b) => b.id === this.selectedBuildingId)
+          ) {
+            this.selectedBuildingId = null;
+            this.renderer?.setSelectedBuildingId(null);
+          }
+          if (
+            this.selectedIntersection &&
+            !this.isRoadIntersection(this.selectedIntersection.x, this.selectedIntersection.y)
+          ) {
+            this.selectedIntersection = null;
+          }
+        } else {
+          modernSound.play('error');
+          this.toast(res.reason ?? 'Yıkılacak yapı bulunamadı.', 'err');
+        }
+        break;
+      }
+    }
+
+    this.dragPath = [];
+    this.dragPathSeen.clear();
+    if (this.hoveredCell) {
+      this.updateHoverPreview(this.hoveredCell);
+    } else {
+      this.setLivePreview(null);
+    }
+    this.emit();
+  }
+
+  // --- Canlı Önizleme Hesaplayıcıları ---
+
+  private setLivePreview(preview: ModernPreviewState | null): void {
+    this.preview = preview;
+    this.renderer?.setPreview(preview);
+    this.emitThrottled();
+  }
+
+  private updateHoverPreview(pt: GridPt): void {
+    if (!this.game) return;
+
+    switch (this.tool.kind) {
+      case 'inspect':
+        this.setLivePreview(null);
+        return;
+
+      case 'road': {
+        const rType = this.tool.roadType ?? this.selectedRoadType;
+        const mode = this.tool.roadDrawMode ?? this.roadDrawMode;
+        if (mode === 'curve' && this.curvePoints.length === 1) {
+          const cells = rasterLine4(this.curvePoints[0].x, this.curvePoints[0].y, pt.x, pt.y);
+          this.setLivePreview(this.buildRoadPreview(cells, rType, pt, 'Eğri (2/3): Kontrol noktasını tıklayın'));
+        } else if (mode === 'curve' && this.curvePoints.length === 2) {
+          const [p0, p1] = this.curvePoints;
+          const cells = rasterQuadraticBezier(p0, p1, pt);
+          this.setLivePreview(this.buildRoadPreview(cells, rType, p1, 'Eğri (3/3): Bitiş noktasını tıklayın'));
+        } else {
+          this.setLivePreview(this.buildRoadPreview([pt], rType));
+        }
+        return;
+      }
+
+      case 'road_upgrade':
+        this.setLivePreview(this.buildUpgradePreview([pt], this.tool.roadType ?? this.selectedRoadType));
+        return;
+
+      case 'road_flip':
+        this.setLivePreview(this.buildFlipPreview([pt]));
+        return;
+
+      case 'zone': {
+        const zType = this.tool.zoneType ?? this.selectedZoneType;
+        const mode = this.tool.zoneDrawMode ?? this.zoneDrawMode;
+        if (mode === 'fill') {
+          const cells = this.computeZoneFillCells(pt, zType);
+          this.setLivePreview(this.buildZonePreview(cells, zType));
+        } else if (mode === 'brush') {
+          const brush: GridPt[] = [
+            { x: pt.x, y: pt.y },
+            { x: pt.x + 1, y: pt.y },
+            { x: pt.x, y: pt.y + 1 },
+            { x: pt.x + 1, y: pt.y + 1 },
+          ];
+          this.setLivePreview(this.buildZonePreview(brush, zType));
+        } else {
+          this.setLivePreview(this.buildZonePreview([pt], zType));
+        }
+        return;
+      }
+
+      case 'building': {
+        const defId = this.tool.buildingTypeId;
+        if (!defId) return;
+        this.setLivePreview(this.buildBuildingPreview(defId, pt));
+        return;
+      }
+
+      case 'power_line':
+        this.setLivePreview(this.buildPowerLinePreview([pt]));
+        return;
+
+      case 'pipe':
+        this.setLivePreview(this.buildPipePreview([pt]));
+        return;
+
+      case 'transit_line':
+        this.setLivePreview(this.buildTransitLinePreview(pt));
+        return;
+
+      case 'district': {
+        const districtId = this.tool.districtId ?? this.selectedDistrictId ?? 0;
+        const size = this.districtBrushSize;
+        const half = Math.floor(size / 2);
+        const brush: GridPt[] = [];
+        for (let dy = 0; dy < size; dy++) {
+          for (let dx = 0; dx < size; dx++) {
+            brush.push({ x: pt.x + dx - (size > 2 ? half : 0), y: pt.y + dy - (size > 2 ? half : 0) });
+          }
+        }
+        this.setLivePreview(this.buildDistrictPreview(brush, districtId));
+        return;
+      }
+
+      case 'terraform': {
+        const mode = this.tool.terraformMode ?? this.selectedTerraformMode;
+        const size = this.terraformBrushSize;
+        const half = Math.floor(size / 2);
+        const brush: GridPt[] = [];
+        for (let dy = 0; dy < size; dy++) {
+          for (let dx = 0; dx < size; dx++) {
+            brush.push({ x: pt.x + dx - half, y: pt.y + dy - half });
+          }
+        }
+        this.setLivePreview(this.buildTerraformPreview(brush, mode));
+        return;
+      }
+
+      case 'bulldoze':
+        this.setLivePreview(this.buildBulldozePreview([pt]));
+        return;
+
+      case 'tile_buy':
+        this.setLivePreview(this.buildTileBuyPreview(pt));
+        return;
+    }
+  }
+
+  private buildRoadPreview(
+    pts: GridPt[],
+    roadType: ModernRoadType,
+    controlPoint: GridPt | null = null,
+    overrideLabel?: string,
+  ): ModernPreviewState {
+    const g = this.game!;
+    const def = ROAD_CATALOG[roadType];
+    const code = ROAD_TYPE_TO_CODE[roadType];
+    const elev = this.roadElev;
+    const { w, terrain, occ, road, roadElev } = g.state.grid;
+    const unlocked = g.isMilestoneUnlocked(def.unlockMilestone);
+    const lockReason = !unlocked
+      ? `${def.name} için ${MODERN_MILESTONES[def.unlockMilestone].pop.toLocaleString('tr-TR')} nüfus gereklidir.`
+      : undefined;
+
+    const cells: ModernPreviewCell[] = [];
+    let cost = 0;
+    let firstInvalid: string | undefined = lockReason;
+    let validNew = 0;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      if (!unlocked) {
+        cells.push({ x, y, valid: false, reason: lockReason });
+        continue;
+      }
+      if (!g.isCellUnlocked(x, y)) {
+        const r = 'Kilitli harita karesi içinde kalıyor.';
+        firstInvalid ??= r;
+        cells.push({ x, y, valid: false, reason: r });
+        continue;
+      }
+      const idx = y * w + x;
+      if (occ[idx] >= 0) {
+        const r = 'Mevcut bina üzerine yol çizilemez; önce yıkmalısınız.';
+        firstInvalid ??= r;
+        cells.push({ x, y, valid: false, reason: r });
+        continue;
+      }
+      if (road[idx] === code && roadElev[idx] === elev) {
+        cells.push({ x, y, valid: true });
+        continue;
+      }
+      let cellCost = def.cost;
+      if (elev === 1) cellCost = def.cost + 50;
+      else if (elev === 2) cellCost = def.cost + 70;
+      else if (terrain[idx] === TERRAIN_WATER) cellCost = Math.round(def.cost * 2.5);
+      else if (terrain[idx] === TERRAIN_ROCK) cellCost = Math.round(def.cost * 1.5);
+      cost += cellCost;
+      validNew++;
+      cells.push({ x, y, valid: true });
+    }
+
+    if (!g.state.options.unlimitedMoney && cost > g.state.money) {
+      firstInvalid = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      for (const c of cells) c.valid = false;
+    }
+
+    const elevLabel = elev === 1 ? 'Viyadük' : elev === 2 ? 'Tünel' : '';
+    const label = overrideLabel
+      ? elevLabel
+        ? `${overrideLabel} · ${elevLabel}`
+        : overrideLabel
+      : elevLabel
+        ? `${def.shortName} · ${elevLabel} · ${pts.length} karo (${validNew} yeni)`
+        : `${def.shortName} · ${pts.length} karo (${validNew} yeni)`;
+
+    return {
+      kind: 'road',
+      cells,
+      cost,
+      roadType,
+      controlPoint,
+      label,
+      invalidReason: firstInvalid,
+    };
+  }
+
+  private buildUpgradePreview(pts: GridPt[], roadType: ModernRoadType): ModernPreviewState {
+    const g = this.game!;
+    const targetDef = ROAD_CATALOG[roadType];
+    const targetCode = ROAD_TYPE_TO_CODE[roadType];
+    const { w, road } = g.state.grid;
+    const unlocked = g.isMilestoneUnlocked(targetDef.unlockMilestone);
+    const cells: ModernPreviewCell[] = [];
+    let cost = 0;
+    let validCount = 0;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      if (!unlocked || !g.isCellUnlocked(x, y)) {
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      const idx = y * w + x;
+      const curCode = road[idx];
+      if (curCode > 0 && curCode !== targetCode) {
+        const curType = ROAD_CODE_TO_TYPE[curCode];
+        const curCost = curType ? ROAD_CATALOG[curType].cost : 0;
+        cost += Math.max(Math.round(targetDef.cost * 0.4), targetDef.cost - curCost);
+        validCount++;
+        cells.push({ x, y, valid: true });
+      } else {
+        cells.push({ x, y, valid: false });
+      }
+    }
+
+    let invalidReason: string | undefined;
+    if (!unlocked) {
+      invalidReason = `${targetDef.name} için ${MODERN_MILESTONES[targetDef.unlockMilestone].pop.toLocaleString('tr-TR')} nüfus gereklidir.`;
+    } else if (validCount === 0) {
+      invalidReason = 'Yükseltilebilecek farklı türde mevcut yol yok.';
+    } else if (!g.state.options.unlimitedMoney && cost > g.state.money) {
+      invalidReason = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      for (const c of cells) c.valid = false;
+    }
+
+    return {
+      kind: 'upgrade',
+      cells,
+      cost,
+      roadType,
+      label: `Yol Yükselt → ${targetDef.shortName} (${validCount} karo)`,
+      invalidReason,
+    };
+  }
+
+  private buildFlipPreview(pts: GridPt[]): ModernPreviewState {
+    const g = this.game!;
+    const { w, road } = g.state.grid;
+    const oneWayCode = ROAD_TYPE_TO_CODE.road_2l_oneway;
+    const rampCode = ROAD_TYPE_TO_CODE.highway_ramp;
+    const cells: ModernPreviewCell[] = [];
+    let validCount = 0;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      const idx = y * w + x;
+      const ok = g.isCellUnlocked(x, y) && (road[idx] === oneWayCode || road[idx] === rampCode);
+      if (ok) validCount++;
+      cells.push({ x, y, valid: ok });
+    }
+
+    return {
+      kind: 'flip',
+      cells,
+      cost: 0,
+      label: `Tek Yön Çevir (${validCount} karo)`,
+      invalidReason: validCount === 0 ? 'Tek yönlü cadde veya otoyol rampası seçin.' : undefined,
+    };
+  }
+
+  private buildZonePreview(pts: GridPt[], zoneType: ModernZoneType): ModernPreviewState {
+    const g = this.game!;
+    const { w, terrain, road, occ, zone } = g.state.grid;
+    const unlocked = zoneType === 'none' || g.isMilestoneUnlocked(ZONE_CATALOG[zoneType].unlockMilestone);
+    const zCode = ZONE_TYPE_TO_CODE[zoneType];
+    const cells: ModernPreviewCell[] = [];
+    let validCount = 0;
+    let firstInvalid: string | undefined;
+
+    if (zoneType !== 'none' && !unlocked) {
+      const zdef = ZONE_CATALOG[zoneType];
+      firstInvalid = `${zdef.name} için ${MODERN_MILESTONES[zdef.unlockMilestone].pop.toLocaleString('tr-TR')} nüfus gereklidir.`;
+    }
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      const idx = y * w + x;
+      if (!unlocked) {
+        cells.push({ x, y, valid: false, reason: firstInvalid });
+        continue;
+      }
+      if (!g.isCellUnlocked(x, y)) {
+        const r = 'Kilitli harita karesine imar uygulanamaz.';
+        firstInvalid ??= r;
+        cells.push({ x, y, valid: false, reason: r });
+        continue;
+      }
+      if (zoneType === 'none') {
+        const ok = zone[idx] !== 0;
+        if (ok) validCount++;
+        cells.push({ x, y, valid: ok });
+        continue;
+      }
+      if (terrain[idx] === TERRAIN_WATER) {
+        firstInvalid ??= 'Su alanlarına imar yapılamaz.';
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      if (road[idx] > 0) {
+        continue;
+      }
+      if (occ[idx] >= 0) {
+        const b = g.state.buildings.find((it) => it.id === occ[idx]);
+        if (b && b.zone === 'none') {
+          firstInvalid ??= 'Kamu binalarının üzerine imar uygulanamaz.';
+          cells.push({ x, y, valid: false });
+          continue;
+        }
+      }
+      const near = hasZonableRoadNear(g, x, y);
+      if (!near.zonable) {
+        const r = near.highwayOnly
+          ? 'Otoyol kenarına doğrudan imar yapılamaz; önce cadde bağlayın.'
+          : 'İmar yalnızca caddeye ≤4 karo mesafedeki arsalara uygulanabilir.';
+        firstInvalid ??= r;
+        cells.push({ x, y, valid: false, reason: r });
+        continue;
+      }
+      if (zone[idx] !== zCode) validCount++;
+      cells.push({ x, y, valid: true });
+    }
+
+    const zLabel = zoneType === 'none' ? 'İmarı Temizle' : ZONE_CATALOG[zoneType].shortName;
+    return {
+      kind: 'zone',
+      cells,
+      cost: 0,
+      zoneType,
+      label: `${zLabel} · ${validCount} karo`,
+      invalidReason: validCount === 0 ? (firstInvalid ?? 'Seçili alanda uygun imar karosu yok.') : undefined,
+    };
+  }
+
+  private computeZoneFillCells(start: GridPt, zoneType: ModernZoneType): GridPt[] {
+    const g = this.game!;
+    if (!g.isCellInBounds(start.x, start.y) || !g.isCellUnlocked(start.x, start.y)) return [start];
+    const { w, h, terrain, road, occ, zone } = g.state.grid;
+    const startIdx = start.y * w + start.x;
+    const startZone = zone[startIdx];
+
+    if (zoneType !== 'none') {
+      if (terrain[startIdx] === TERRAIN_WATER || road[startIdx] > 0) return [start];
+      if (!hasZonableRoadNear(g, start.x, start.y).zonable) return [start];
+    } else if (startZone === 0) {
+      return [start];
+    }
+
+    const out: GridPt[] = [];
+    const visited = new Uint8Array(w * h);
+    const queue: GridPt[] = [start];
+    visited[startIdx] = 1;
+    const MAX_FILL = 256;
+
+    while (queue.length > 0 && out.length < MAX_FILL) {
+      const cur = queue.shift()!;
+      out.push(cur);
+      const dirs: [number, number][] = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ];
+      for (const [dx, dy] of dirs) {
+        const nx = cur.x + dx;
+        const ny = cur.y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const nIdx = ny * w + nx;
+        if (visited[nIdx]) continue;
+        visited[nIdx] = 1;
+        if (!g.isCellUnlocked(nx, ny)) continue;
+        if (zone[nIdx] !== startZone) continue;
+        if (zoneType !== 'none') {
+          if (terrain[nIdx] === TERRAIN_WATER || road[nIdx] > 0 || occ[nIdx] >= 0) continue;
+          if (!hasZonableRoadNear(g, nx, ny).zonable) continue;
+        }
+        queue.push({ x: nx, y: ny });
+      }
+    }
+    return out;
+  }
+
+  private buildBuildingPreview(defId: string, cursor: GridPt): ModernPreviewState {
+    const g = this.game!;
+    const def = BUILDING_CATALOG[defId];
+    if (!def) {
+      return { kind: 'building', cells: [], cost: 0, invalidReason: 'Bilinmeyen yapı.' };
+    }
+    const bx = cursor.x - Math.floor(def.w / 2);
+    const by = cursor.y - Math.floor(def.h / 2);
+    const check = g.canPlaceBuilding(defId, bx, by);
+    const cells: ModernPreviewCell[] = [];
+
+    for (let dy = 0; dy < def.h; dy++) {
+      for (let dx = 0; dx < def.w; dx++) {
+        const cx = bx + dx;
+        const cy = by + dy;
+        if (g.isCellInBounds(cx, cy)) {
+          cells.push({ x: cx, y: cy, valid: check.ok, reason: check.ok ? undefined : check.reason });
+        }
+      }
+    }
+
+    let extra = '';
+    if (def.windScaled && g.isCellInBounds(cursor.x, cursor.y)) {
+      const windVal = g.state.grid.wind[cursor.y * g.state.grid.w + cursor.x];
+      const estMw = Math.round(2 + (windVal / 100) * 14);
+      extra = ` · Rüzgâr ~${estMw} MW`;
+    } else if (def.powerProdMW > 0) {
+      extra = ` · +${def.powerProdMW} MW`;
+    } else if (def.waterProdM3 > 0) {
+      extra = ` · +${def.waterProdM3.toLocaleString('tr-TR')} m³`;
+    } else if (def.sewageCapM3 > 0) {
+      extra = ` · +${def.sewageCapM3.toLocaleString('tr-TR')} m³`;
+    } else if (def.serviceRadius > 0) {
+      extra = ` · Yarıçap ${def.serviceRadius}`;
+    }
+
+    return {
+      kind: 'building',
+      cells,
+      cost: def.cost,
+      buildingTypeId: defId,
+      serviceRadius: def.serviceRadius > 0 ? def.serviceRadius : undefined,
+      label: `${def.name}${extra}`,
+      invalidReason: check.ok ? undefined : check.reason,
+    };
+  }
+
+  private validateTransitStop(pt: GridPt, kind: ModernTransitKind): { valid: boolean; reason?: string } {
+    const g = this.game!;
+    if (!g.isCellInBounds(pt.x, pt.y)) {
+      return { valid: false, reason: 'Durak harita sınırları dışında kalıyor.' };
+    }
+    if (!g.isCellUnlocked(pt.x, pt.y)) {
+      return { valid: false, reason: 'Kilitli harita karesine toplu taşıma durağı konamaz.' };
+    }
+    if (kind === 'bus' || kind === 'tram') {
+      if (!hasAnyRoadWithin(g, pt.x, pt.y, 2)) {
+        return { valid: false, reason: `${TRANSIT_KIND_NAMES[kind]} durakları yol üzerinde veya kenarında olmalıdır.` };
+      }
+    } else {
+      const idx = pt.y * g.state.grid.w + pt.x;
+      if (g.state.grid.terrain[idx] === TERRAIN_WATER) {
+        return { valid: false, reason: `${TRANSIT_KIND_NAMES[kind]} durağı su üzerine kurulamaz.` };
+      }
+    }
+    return { valid: true };
+  }
+
+  private handleTransitStopClick(pt: GridPt): void {
+    const g = this.game;
+    if (!g) return;
+    const kind = this.tool.transitKind ?? 'bus';
+    const check = this.validateTransitStop(pt, kind);
+    if (!check.valid) {
+      modernSound.play('error');
+      this.toast(check.reason ?? 'Bu konuma durak yerleştirilemez.', 'err');
+      return;
+    }
+    const already = this.transitStops.some((s) => s.x === pt.x && s.y === pt.y);
+    if (already) {
+      this.toast('Bu durak zaten hatta eklendi.', 'warn');
+      return;
+    }
+    this.transitStops.push({ x: pt.x, y: pt.y });
+    modernSound.play('click');
+    this.setLivePreview(this.buildTransitLinePreview(pt));
+    this.emit();
+  }
+
+  private buildTransitLinePreview(cursor: GridPt): ModernPreviewState {
+    const g = this.game!;
+    const kind = this.tool.transitKind ?? 'bus';
+    const curCheck = this.validateTransitStop(cursor, kind);
+    const cells: ModernPreviewCell[] = this.transitStops.map((s) => ({ x: s.x, y: s.y, valid: true }));
+    const dup = this.transitStops.some((s) => s.x === cursor.x && s.y === cursor.y);
+    if (!dup && g.isCellInBounds(cursor.x, cursor.y)) {
+      cells.push({ x: cursor.x, y: cursor.y, valid: curCheck.valid, reason: curCheck.reason });
+    }
+    const baseCost = kind === 'metro' ? 3_200 : kind === 'train' ? 2_500 : kind === 'tram' ? 1_400 : 600;
+    const perStop = kind === 'metro' ? 600 : kind === 'train' ? 500 : kind === 'tram' ? 300 : 150;
+    const stopCount = Math.max(2, this.transitStops.length + (curCheck.valid && !dup ? 1 : 0));
+    const estCost = baseCost + stopCount * perStop;
+    const hint =
+      this.transitStops.length >= 2
+        ? `${TRANSIT_KIND_NAMES[kind]} · ${this.transitStops.length} durak (Sağ tık / Enter: Bitir)`
+        : `${TRANSIT_KIND_NAMES[kind]} · ${this.transitStops.length} durak (En az 2 durak tıklayın)`;
+    return {
+      kind: kind === 'metro' ? 'pipe' : 'power_line',
+      cells,
+      cost: estCost,
+      label: hint,
+      invalidReason: !curCheck.valid ? curCheck.reason : undefined,
+    };
+  }
+
+  private buildDistrictPreview(pts: GridPt[], districtId: number): ModernPreviewState {
+    const g = this.game!;
+    const { w, terrain, district } = g.state.grid;
+    const cells: ModernPreviewCell[] = [];
+    let validCount = 0;
+    let firstInvalid: string | undefined;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      if (!g.isCellUnlocked(x, y)) {
+        firstInvalid ??= 'Kilitli harita karesine mahalle boyanamaz.';
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      const idx = y * w + x;
+      if (districtId !== 0 && terrain[idx] === TERRAIN_WATER) {
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      if (district[idx] !== districtId) validCount++;
+      cells.push({ x, y, valid: true });
+    }
+
+    const dName =
+      districtId === 0
+        ? 'Mahalle Silgisi'
+        : (g.state.districts.find((d) => d.id === districtId)?.name ?? 'Mahalle');
+    return {
+      kind: 'zone',
+      cells,
+      cost: 0,
+      label: `${dName} · ${this.districtBrushSize}×${this.districtBrushSize} fırça (${validCount} karo)`,
+      invalidReason: validCount === 0 && firstInvalid ? firstInvalid : undefined,
+    };
+  }
+
+  private buildTerraformPreview(pts: GridPt[], mode: ModernTerraformMode): ModernPreviewState {
+    const g = this.game!;
+    const { w, terrain, occ, road, zone } = g.state.grid;
+    const unitCost = TERRAFORM_COST_BY_MODE[mode] ?? 20;
+    const modeLabels: Record<ModernTerraformMode, string> = {
+      raise: 'Arazi Yükselt',
+      lower: 'Arazi Alçalt',
+      level: 'Arazi Düzle',
+      trees: 'Ağaç Dik',
+      clear_trees: 'Ağaç Kes',
+    };
+
+    const cells: ModernPreviewCell[] = [];
+    let validCount = 0;
+    let firstInvalid: string | undefined;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      if (!g.isCellUnlocked(x, y)) {
+        firstInvalid ??= 'Kilitli harita karesinde arazi düzenlenemez.';
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      const idx = y * w + x;
+      if (occ[idx] >= 0 || road[idx] > 0) {
+        firstInvalid ??= 'Bina veya yol bulunan karolarda arazi düzenlenemez.';
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      if (mode === 'trees') {
+        const curT = terrain[idx];
+        const ok = curT !== TERRAIN_WATER && curT !== TERRAIN_ROCK && curT !== TERRAIN_FOREST && zone[idx] === 0;
+        if (ok) validCount++;
+        cells.push({ x, y, valid: ok });
+      } else if (mode === 'clear_trees') {
+        const ok = terrain[idx] === TERRAIN_FOREST;
+        if (ok) validCount++;
+        cells.push({ x, y, valid: ok });
+      } else {
+        validCount++;
+        cells.push({ x, y, valid: true });
+      }
+    }
+
+    const cost = g.state.options.unlimitedMoney ? 0 : validCount * unitCost;
+    if (!g.state.options.unlimitedMoney && cost > g.state.money) {
+      firstInvalid = `Arazi düzenlemesi için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      for (const c of cells) c.valid = false;
+    }
+
+    return {
+      kind: mode === 'lower' || mode === 'clear_trees' ? 'bulldoze' : 'zone',
+      cells,
+      cost,
+      label: `${modeLabels[mode]} · ${this.terraformBrushSize}×${this.terraformBrushSize} (${validCount} karo)`,
+      invalidReason: validCount === 0 ? (firstInvalid ?? 'Uygulanabilecek uygun karo yok.') : firstInvalid,
+    };
+  }
+
+  private buildPowerLinePreview(pts: GridPt[]): ModernPreviewState {
+    const g = this.game!;
+    const { w, occ, powerLine, road, zone, terrain } = g.state.grid;
+    const cells: ModernPreviewCell[] = [];
+    const validIndices: number[] = [];
+    let firstInvalid: string | undefined;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      if (!g.isCellUnlocked(x, y)) {
+        firstInvalid ??= 'Kilitli harita karesine elektrik hattı çekilemez.';
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      const idx = y * w + x;
+      if (occ[idx] >= 0 || zone[idx] > 0) {
+        firstInvalid ??= 'Bina veya imarlı alan üzerine elektrik hattı yerleştirilemez.';
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      if (powerLine[idx] === 0) validIndices.push(idx);
+      cells.push({ x, y, valid: true });
+    }
+
+    let pylonCount = 0;
+    let lastPylonPos = -99;
+    for (let i = 0; i < validIndices.length; i++) {
+      const idx = validIndices[i];
+      const canPylon = occ[idx] < 0 && road[idx] === 0 && zone[idx] === 0 && terrain[idx] !== TERRAIN_WATER;
+      if (!canPylon) continue;
+      const isFirst = pylonCount === 0;
+      const isLast = i === validIndices.length - 1;
+      const spacingOk = i - lastPylonPos >= 3 && validIndices.length - 1 - i >= 2;
+      if (isFirst || (isLast && i - lastPylonPos >= 2) || spacingOk) {
+        pylonCount++;
+        lastPylonPos = i;
+      }
+    }
+
+    const wireOnly = validIndices.length - pylonCount;
+    const cost =
+      validIndices.length === 0
+        ? 0
+        : Math.max(POWER_WIRE_SPAN_COST, pylonCount * POWER_LINE_COST_PER_CELL + wireOnly * POWER_WIRE_SPAN_COST);
+    if (!g.state.options.unlimitedMoney && cost > g.state.money) {
+      firstInvalid = `Elektrik hattı için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      for (const c of cells) c.valid = false;
+    }
+
+    return {
+      kind: 'power_line',
+      cells,
+      cost,
+      label: `Elektrik Hattı · ${pylonCount} direk · ${validIndices.length} karo`,
+      invalidReason: validIndices.length === 0 ? (firstInvalid ?? 'Hat eklenecek yeni karo yok.') : firstInvalid,
+    };
+  }
+
+  private buildPipePreview(pts: GridPt[]): ModernPreviewState {
+    const g = this.game!;
+    const { w, pipe } = g.state.grid;
+    const cells: ModernPreviewCell[] = [];
+    let validCount = 0;
+    let firstInvalid: string | undefined;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      if (!g.isCellUnlocked(x, y)) {
+        firstInvalid ??= 'Kilitli harita karesine yeraltı borusu döşenemez.';
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      const idx = y * w + x;
+      if (pipe[idx] === 0) validCount++;
+      cells.push({ x, y, valid: true });
+    }
+
+    const cost = validCount * PIPE_COST_PER_CELL;
+    if (!g.state.options.unlimitedMoney && cost > g.state.money) {
+      firstInvalid = `Boru hattı için yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+      for (const c of cells) c.valid = false;
+    }
+
+    return {
+      kind: 'pipe',
+      cells,
+      cost,
+      label: `Yeraltı Su + Kanalizasyon Borusu · ${validCount} yeni karo`,
+      invalidReason: validCount === 0 ? (firstInvalid ?? 'Boru döşenecek yeni karo yok.') : firstInvalid,
+    };
+  }
+
+  private buildBulldozePreview(pts: GridPt[]): ModernPreviewState {
+    const g = this.game!;
+    const { w, occ, road, powerLine, pipe, zone } = g.state.grid;
+    const cells: ModernPreviewCell[] = [];
+    let hits = 0;
+
+    for (const { x, y } of pts) {
+      if (!g.isCellInBounds(x, y)) continue;
+      if (!g.isCellUnlocked(x, y)) {
+        cells.push({ x, y, valid: false });
+        continue;
+      }
+      const idx = y * w + x;
+      const hasAny = occ[idx] >= 0 || road[idx] > 0 || powerLine[idx] === 1 || pipe[idx] === 1 || zone[idx] > 0;
+      if (hasAny) hits++;
+      cells.push({ x, y, valid: hasAny });
+    }
+
+    return {
+      kind: 'bulldoze',
+      cells,
+      cost: hits * BULLDOZE_COST_PER_ITEM,
+      label: `Yıkım · ${hits} öge`,
+      invalidReason: hits === 0 ? 'Yıkılacak yapı, yol veya hat yok.' : undefined,
+    };
+  }
+
+  private buildTileBuyPreview(pt: GridPt): ModernPreviewState {
+    const g = this.game!;
+    const { tileCols, tileRows, tileSize, unlockedTiles } = g.state.grid;
+    const tx = Math.floor(pt.x / tileSize);
+    const ty = Math.floor(pt.y / tileSize);
+
+    if (tx < 0 || ty < 0 || tx >= tileCols || ty >= tileRows) {
+      return { kind: 'tile_buy', cells: [], cost: 0, invalidReason: 'Harita sınırı dışında.' };
+    }
+
+    const tidx = ty * tileCols + tx;
+    const alreadyOpen = unlockedTiles[tidx] === 1;
+    const adj =
+      (tx > 0 && unlockedTiles[ty * tileCols + (tx - 1)] === 1) ||
+      (tx + 1 < tileCols && unlockedTiles[ty * tileCols + (tx + 1)] === 1) ||
+      (ty > 0 && unlockedTiles[(ty - 1) * tileCols + tx] === 1) ||
+      (ty + 1 < tileRows && unlockedTiles[(ty + 1) * tileCols + tx] === 1);
+
+    const currentUnlocked = g.state.unlockedTiles.filter(Boolean).length;
+    const cost = 12_000 + Math.max(0, currentUnlocked - 4) * 4_000;
+    const hasCredit =
+      g.state.options.unlockAll || g.state.options.unlockAllTiles || g.state.tilePurchaseCredits > 0;
+
+    let reason: string | undefined;
+    if (alreadyOpen) reason = 'Bu harita karesi zaten açık.';
+    else if (!adj) reason = 'Yeni kare yalnızca mevcut açık bir kareye bitişik olabilir.';
+    else if (!hasCredit) reason = 'Yeni kare açmak için bir sonraki kilometre taşına ulaşmalısınız.';
+    else if (!g.state.options.unlimitedMoney && g.state.money < cost) {
+      reason = `Yeterli bütçe yok (Gerekli: ${cost.toLocaleString('tr-TR')} ₵).`;
+    }
+
+    const valid = !reason;
+    const x0 = tx * tileSize;
+    const y0 = ty * tileSize;
+    // Kenar çizgisi karolarını önizle (hafif ve net)
+    const cells: ModernPreviewCell[] = [];
+    for (let i = 0; i < tileSize; i += 2) {
+      cells.push({ x: x0 + i, y: y0, valid });
+      cells.push({ x: x0 + i, y: y0 + tileSize - 1, valid });
+      cells.push({ x: x0, y: y0 + i, valid });
+      cells.push({ x: x0 + tileSize - 1, y: y0 + i, valid });
+    }
+
+    return {
+      kind: 'tile_buy',
+      cells,
+      cost: alreadyOpen ? 0 : cost,
+      label: `Harita Karesi (${tx + 1},${ty + 1})`,
+      invalidReason: reason,
+    };
+  }
+}
+
+export const modernCtl = new ModernController();
+
+if (typeof window !== 'undefined') {
+  (window as unknown as { modernCtl?: ModernController }).modernCtl = modernCtl;
+}

@@ -1,0 +1,147 @@
+/* Kentora — kabuk stilleri (temel düzen + başlangıç ekranı). Şehir modunun paletini kullanır. */
+
+* { box-sizing: border-box; }
+
+html, body {
+  position: fixed;
+  inset: 0;
+  width: 100dvw;
+  height: 100dvh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: #131824;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+  color: #edf2fa;
+  font-size: 14px;
+  user-select: none;
+}
+
+#stage { position: fixed; inset: 0; width: 100dvw; height: 100dvh; overflow: hidden; }
+#stage canvas { position: fixed; inset: 0; display: block; max-width: 100dvw; max-height: 100dvh; touch-action: none; }
+#ui { position: fixed; inset: 0; width: 100dvw; height: 100dvh; overflow: hidden; pointer-events: none; z-index: 2; }
+#ui button, #ui input, #ui select, #ui textarea, #ui .kt-screen { pointer-events: auto; }
+
+button { font: inherit; cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: default; }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: rgba(19, 24, 36, 0.5); }
+::-webkit-scrollbar-thumb { background: #425275; border-radius: 3px; }
+
+/* --- Başlangıç ekranı ------------------------------------------------------- */
+
+.kt-screen {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #131824;
+  overflow: hidden;
+}
+
+.kt-loading { color: #a5b4cf; font-size: 15px; letter-spacing: 0.02em; }
+
+.kt-sky {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 70% 55% at 50% 100%, rgba(232, 106, 74, 0.28), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 85% 10%, rgba(78, 141, 245, 0.18), transparent 70%),
+    linear-gradient(180deg, #0f1420 0%, #172036 55%, #2a2638 100%);
+}
+
+.kt-skyline {
+  position: absolute;
+  left: 50%;
+  bottom: -6px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: flex-end;
+  gap: 0;
+  opacity: 0.55;
+  filter: saturate(0.85) drop-shadow(0 0 24px rgba(232, 106, 74, 0.25));
+  pointer-events: none;
+}
+.kt-skyline img { display: block; margin: 0 -14px; image-rendering: auto; }
+
+.kt-card {
+  position: relative;
+  z-index: 1;
+  width: min(420px, calc(100dvw - 32px));
+  margin-bottom: 12dvh;
+  padding: 30px 30px 22px;
+  border-radius: 18px;
+  background: rgba(19, 24, 36, 0.86);
+  border: 1px solid #2c3750;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  backdrop-filter: blur(8px);
+  text-align: center;
+}
+
+.kt-logo { display: flex; justify-content: center; margin-bottom: 10px; }
+
+.kt-title {
+  margin: 0;
+  font-size: 44px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #edf2fa;
+}
+
+.kt-sub { margin: 4px 0 22px; color: #a5b4cf; font-size: 15px; }
+
+.kt-actions { display: flex; flex-direction: column; gap: 10px; }
+
+.kt-btn {
+  width: 100%;
+  padding: 12px 18px;
+  border-radius: 10px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #edf2fa;
+  background: rgba(28, 36, 54, 0.94);
+  border: 1px solid #2c3750;
+  transition: filter 0.12s ease, transform 0.08s ease, border-color 0.12s ease;
+}
+.kt-btn:hover:not(:disabled) { filter: brightness(1.12); border-color: #425275; }
+.kt-btn:active:not(:disabled) { transform: translateY(1px); }
+
+.kt-btn-primary {
+  background: linear-gradient(135deg, #e86a4a 0%, #f48163 100%);
+  border-color: #f48163;
+  color: #131824;
+  box-shadow: 0 6px 20px rgba(232, 106, 74, 0.3);
+}
+.kt-btn-sage {
+  background: rgba(62, 196, 154, 0.16);
+  border-color: #3ec49a;
+  color: #d9f7ec;
+}
+
+.kt-error {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(232, 84, 104, 0.18);
+  border: 1px solid #e85468;
+  color: #ffd9de;
+  font-size: 13px;
+}
+
+.kt-note {
+  margin: 18px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #7484a3;
+  font-size: 12.5px;
+}
+.kt-dot { width: 7px; height: 7px; border-radius: 50%; background: #f0b44c; box-shadow: 0 0 8px rgba(240, 180, 76, 0.7); }
+
+@media (max-height: 560px) {
+  .kt-skyline { display: none; }
+  .kt-card { margin-bottom: 0; }
+}
