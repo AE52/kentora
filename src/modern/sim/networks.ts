@@ -21,6 +21,7 @@ import {
   type ModernPowerBlackout,
   type ModernTransitTransferHub,
 } from './types';
+import { computeTransitDemand, refreshTransitRoutes } from './transitRoutes';
 import {
   isElevatedRoadCode,
   roadCodeOnLayer,
@@ -1398,6 +1399,8 @@ export function recomputeCityFields(state: ModernCityState): void {
 
   // Toplu taşıma hatları: yolcu sayısı, bilet geliri, arazi değeri ve trafik azaltma (-%35'e kadar)
   const transitLines = state.transitLines;
+  // Yol ağı değiştiyse otobüs/tramvay güzergâhlarını tazele (kopan hat `broken` olur)
+  refreshTransitRoutes(state);
   const lineTicketPrice: number[] = [];
   const lineFreeTransit: boolean[] = [];
   const lineBaseRidership: number[] = [];
@@ -1406,19 +1409,26 @@ export function recomputeCityFields(state: ModernCityState): void {
     for (let li = 0; li < transitLines.length; li++) {
       const line = transitLines[li];
       const ticketPrice =
-        line.kind === 'train' ? 2.8 : line.kind === 'metro' ? 2.6 : line.kind === 'tram' ? 2.0 : 1.6;
+        line.kind === 'train'
+          ? 2.8
+          : line.kind === 'metro'
+            ? 2.6
+            : line.kind === 'ferry'
+              ? 2.4
+              : line.kind === 'tram'
+                ? 2.0
+                : 1.6;
       lineTicketPrice[li] = ticketPrice;
       lineFreeTransit[li] = false;
       lineBaseRidership[li] = 0;
 
-      if (!line.stops || line.stops.length < 2) {
+      if (!line.stops || line.stops.length < 2 || line.broken) {
         line.monthlyRidership = 0;
         line.ticketRevenue = 0;
+        line.capacity = 0;
         continue;
       }
 
-      const catchRadius =
-        line.kind === 'metro' ? 14 : line.kind === 'train' ? 15 : line.kind === 'tram' ? 11 : 10;
       const baseRelief =
         line.kind === 'metro' ? 0.3 : line.kind === 'train' ? 0.26 : line.kind === 'tram' ? 0.22 : 0.16;
       const lvBonus =
@@ -1444,7 +1454,20 @@ export function recomputeCityFields(state: ModernCityState): void {
       );
 
       // Durak çevresi ve duraklar arası koridor boyunca trafik rahatlatma uygula
-      for (let si = 0; si < line.stops.length; si++) {
+      const routePath = line.path;
+      if (routePath && routePath.length > 1) {
+        for (let si = 0; si < line.stops.length; si++) {
+          const st = line.stops[si];
+          stampFloatCircleAdd(scratchTransitRelief, w, h, st.x, st.y, reliefRadius, reliefPeak, 0.35);
+        }
+        // Gerçek güzergâh boyunca örnekle (≈4 karoda bir)
+        const step = Math.max(2, Math.min(6, Math.floor(routePath.length / 24) || 4));
+        for (let k = step; k < routePath.length - 1; k += step) {
+          const p = routePath[k];
+          stampFloatCircleAdd(scratchTransitRelief, w, h, p.x, p.y, reliefRadius * 0.85, reliefPeak * 0.85, 0.35);
+        }
+      }
+      for (let si = 0; si < line.stops.length && !(routePath && routePath.length > 1); si++) {
         const st = line.stops[si];
         stampFloatCircleAdd(scratchTransitRelief, w, h, st.x, st.y, reliefRadius, reliefPeak, 0.35);
         if (si + 1 < line.stops.length) {
@@ -1460,34 +1483,13 @@ export function recomputeCityFields(state: ModernCityState): void {
         }
       }
 
-      // Hat çevresindeki binalardan aylık yolcu hesabı
-      let catchmentPopJobs = 0;
-      const r2 = catchRadius * catchRadius;
-      for (let bi = 0; bi < buildings.length; bi++) {
-        const b = buildings[bi];
-        if (b.construction < 1 || b.zone === 'none') continue;
-        const bx = b.x + b.w * 0.5;
-        const by = b.y + b.h * 0.5;
-        let served = false;
-        for (let si = 0; si < line.stops.length; si++) {
-          const dx = bx - line.stops[si].x;
-          const dy = by - line.stops[si].y;
-          if (dx * dx + dy * dy <= r2) {
-            served = true;
-            break;
-          }
-        }
-        if (served) {
-          catchmentPopJobs += b.occupants + b.workers;
-        }
-      }
-
-      const modeShare =
-        line.kind === 'metro' ? 0.55 : line.kind === 'train' ? 0.48 : line.kind === 'tram' ? 0.42 : 0.32;
-      const baseRiders = Math.round(
-        (catchmentPopJobs * modeShare + line.stops.length * 14) * transitMult,
-      );
-      const finalRiders = Math.max(0, freeTransitActive ? Math.round(baseRiders * 1.4) : baseRiders);
+      // Yürüme mesafesindeki binalardan aylık yolcu (sıklık + kapasite sınırlı)
+      const dem = computeTransitDemand(state, line);
+      const demand = dem.demand * transitMult * (freeTransitActive ? 1.4 : 1);
+      const capacity = dem.capacity * transitMult;
+      const finalRiders = Math.max(0, Math.round(Math.min(demand, capacity)));
+      line.capacity = Math.round(capacity);
+      line.catchment = dem.catchment;
       lineBaseRidership[li] = finalRiders;
       line.monthlyRidership = finalRiders;
       line.ticketRevenue = freeTransitActive ? 0 : Math.round(line.monthlyRidership * ticketPrice);

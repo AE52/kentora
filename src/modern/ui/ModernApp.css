@@ -1792,6 +1792,62 @@ button.mod-mini-btn.danger:hover {
   font-variant-numeric: tabular-nums;
 }
 
+/* Toplu taşıma hat kartı: kesik hat uyarısı, araç ayarı, yolcu geçmişi */
+.mod-line-broken {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: #ffb4bf;
+  background: rgba(232, 84, 104, 0.14);
+  border: 1px solid rgba(232, 84, 104, 0.4);
+  border-radius: 6px;
+  padding: 4px 6px;
+}
+
+.mod-line-veh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.mod-line-veh .mod-mini-btn {
+  width: 20px;
+  height: 20px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.mod-line-spark {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 22px;
+  padding-top: 2px;
+}
+
+.mod-line-spark span {
+  flex: 1;
+  min-width: 3px;
+  border-radius: 2px 2px 0 0;
+  opacity: 0.85;
+}
+
+.mod-transit-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.mod-transit-legend-row {
+  display: grid;
+  grid-template-columns: 10px 1fr auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--mod-sub);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Mahalle Çekmecesi & 8 Politika */
 .mod-district-toolbar {
   display: flex;

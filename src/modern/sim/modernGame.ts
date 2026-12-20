@@ -46,6 +46,18 @@ import {
   recomputeWaterNetwork,
 } from './networks';
 import {
+  computeTransitRoute,
+  defaultVehicleCount,
+  isRailTrackCell,
+  refreshTransitRoutes,
+  snapTransitStop,
+  transitLineCost,
+  TRANSIT_MAX_VEHICLES,
+  TRANSIT_UPKEEP_PER_VEHICLE,
+  type TransitRouteResult,
+  type TransitStopCheck,
+} from './transitRoutes';
+import {
   AXIS_EW,
   AXIS_NS,
   POWER_MAX_WATER_SPAN,
@@ -206,6 +218,7 @@ const TRANSIT_KIND_LABELS: Record<ModernTransitKind, string> = {
   tram: 'Tramvay Hattı',
   metro: 'Metro Hattı',
   train: 'Banliyö Hattı',
+  ferry: 'Vapur Hattı',
 };
 
 const DISTRICT_DEFAULT_NAMES = [
@@ -1217,6 +1230,8 @@ export class ModernGame {
       if (seen.has(idx)) continue;
       seen.add(idx);
 
+      if (zone !== 'none' && isRailTrackCell(this.state, x, y)) continue;
+
       if (zone === 'none') {
         if (zoneArr[idx] !== 0) {
           undoCells.push({ idx, zone: zoneArr[idx] });
@@ -1385,6 +1400,9 @@ export class ModernGame {
           if (!existing || existing.defId !== 'power_pylon') {
             return { ok: false, cost: def.cost, reason: 'Bu alanda başka bir yapı bulunuyor.' };
           }
+        }
+        if (isRailTrackCell(this.state, cx, cy)) {
+          return { ok: false, cost: def.cost, reason: 'Bu karodan demiryolu geçiyor; ray üzerine yapı kurulamaz.' };
         }
         if (road[idx] > 0) {
           return { ok: false, cost: def.cost, reason: 'Yol üzerine bina yerleştirilemez.' };
@@ -2068,6 +2086,20 @@ export class ModernGame {
 
   // --- Toplu Taşıma Hatları (Aşama C) ---
 
+  /** Tıklanan karoyu hat türüne uygun durak konumuna yakalar (yol, gar, iskele…). */
+  snapTransitStop(kind: ModernTransitKind, x: number, y: number): TransitStopCheck {
+    return snapTransitStop(this.state, kind, x, y);
+  }
+
+  /** Durak listesi için kapalı döngü güzergâh önizlemesi (yol/ray/su üzerinden). */
+  previewTransitRoute(
+    kind: ModernTransitKind,
+    stops: ReadonlyArray<{ x: number; y: number }>,
+    openEnded = false,
+  ): TransitRouteResult {
+    return computeTransitRoute(this.state, kind, stops, { openEnded });
+  }
+
   createTransitLine(
     kind: ModernTransitKind,
     stops: ReadonlyArray<{ x: number; y: number }>,
@@ -2080,59 +2112,30 @@ export class ModernGame {
       return { ok: false, cost: 0, reason: 'Toplu taşıma hattı için en az 2 durak gereklidir.' };
     }
 
-    const { grid } = this.state;
     const cleanStops: Array<{ x: number; y: number }> = [];
     const seen = new Set<string>();
     for (let i = 0; i < stops.length; i++) {
-      const sx = Math.round(stops[i].x);
-      const sy = Math.round(stops[i].y);
-      if (!this.isCellInBounds(sx, sy)) {
-        return { ok: false, cost: 0, reason: 'Durak harita sınırları dışında kalıyor.' };
+      const snap = snapTransitStop(this.state, kind, stops[i].x, stops[i].y);
+      if (!snap.ok) {
+        return { ok: false, cost: 0, reason: `Durak ${i + 1}: ${snap.reason}` };
       }
-      if (!this.isCellUnlocked(sx, sy)) {
-        return { ok: false, cost: 0, reason: 'Kilitli harita karesine toplu taşıma durağı konamaz.' };
-      }
-      const key = `${sx},${sy}`;
+      const key = `${snap.x},${snap.y}`;
       if (seen.has(key)) continue;
       seen.add(key);
-
-      const idx = sy * grid.w + sx;
-      if (kind === 'bus' || kind === 'tram') {
-        if (!hasRoadWithin(grid, sx, sy, 2, false)) {
-          return {
-            ok: false,
-            cost: 0,
-            reason: `${TRANSIT_KIND_LABELS[kind]} durakları yol üzerinde veya yol kenarında olmalıdır.`,
-          };
-        }
-      } else {
-        if (grid.terrain[idx] === TERRAIN_WATER) {
-          return {
-            ok: false,
-            cost: 0,
-            reason: `${TRANSIT_KIND_LABELS[kind]} durağı su üzerine kurulamaz.`,
-          };
-        }
-      }
-      cleanStops.push({ x: sx, y: sy });
+      cleanStops.push({ x: snap.x, y: snap.y });
     }
 
     if (cleanStops.length < 2) {
       return { ok: false, cost: 0, reason: 'En az 2 farklı durak seçilmelidir.' };
     }
 
-    let totalDist = 0;
-    for (let i = 0; i + 1 < cleanStops.length; i++) {
-      totalDist += Math.hypot(
-        cleanStops[i + 1].x - cleanStops[i].x,
-        cleanStops[i + 1].y - cleanStops[i].y,
-      );
+    // Güzergâh gerçek altyapıyı izlemeli: yol (otobüs/tramvay), ray (tren), su (vapur), tünel (metro)
+    const route = computeTransitRoute(this.state, kind, cleanStops);
+    if (!route.ok) {
+      return { ok: false, cost: 0, reason: route.reason };
     }
 
-    const baseCost = kind === 'metro' ? 3_200 : kind === 'train' ? 2_500 : kind === 'tram' ? 1_400 : 600;
-    const perStop = kind === 'metro' ? 600 : kind === 'train' ? 500 : kind === 'tram' ? 300 : 150;
-    const cost = baseCost + cleanStops.length * perStop;
-
+    const cost = transitLineCost(kind, cleanStops.length, route.newTrackCells);
     if (!this.state.options.unlimitedMoney && this.state.money < cost) {
       return {
         ok: false,
@@ -2143,8 +2146,7 @@ export class ModernGame {
 
     this.spend(cost);
     const id = this.state.nextTransitLineId++;
-    const vehicleCount = clamp(cleanStops.length + Math.floor(totalDist / 14), 2, 12);
-    const perVehUpkeep = kind === 'metro' ? 95 : kind === 'train' ? 85 : kind === 'tram' ? 55 : 35;
+    const vehicleCount = defaultVehicleCount(kind, cleanStops.length, route.length);
     const line: ModernTransitLine = {
       id,
       name: (name && name.trim()) || `${TRANSIT_KIND_LABELS[kind]} ${id}`,
@@ -2154,16 +2156,48 @@ export class ModernGame {
       vehicleCount,
       monthlyRidership: 0,
       ticketRevenue: 0,
-      upkeep: vehicleCount * perVehUpkeep,
+      upkeep: vehicleCount * TRANSIT_UPKEEP_PER_VEHICLE[kind],
+      path: route.path,
+      stopPathIdx: route.stopPathIdx,
+      routeLength: Math.round(route.length * 10) / 10,
+      routeRev: 1,
+      ridershipHistory: [],
     };
+
+    // Demiryolu döşenen karolarda imar kaldırılır (ray üzerine bina büyümez)
+    if (kind === 'train') {
+      const { w, zone, occ } = this.state.grid;
+      for (let i = 0; i < route.path.length; i++) {
+        const idx = route.path[i].y * w + route.path[i].x;
+        if (occ[idx] < 0) zone[idx] = 0;
+      }
+    }
 
     this.state.transitLines.push(line);
     recomputeCityFields(this.state);
+    const trackNote =
+      kind === 'train' && route.newTrackCells > 0
+        ? ` ${route.newTrackCells} karo demiryolu döşendi.`
+        : kind === 'tram' && route.newTrackCells > 0
+          ? ` ${route.newTrackCells} karo yola tramvay rayı döşendi.`
+          : '';
     this.pushCitizenPost(
-      `Yeni ${line.name} (${cleanStops.length} durak) hizmete girdi! Trafik yükü azalıyor.`,
+      `Yeni ${line.name} (${cleanStops.length} durak) hizmete girdi!${trackNote} Trafik yükü azalıyor.`,
       'happy',
     );
     return { ok: true, cost, count: cleanStops.length, lineId: id, buildingId: id };
+  }
+
+  /** Hattaki araç sayısını değiştirir (bakım gideri araç sayısıyla ölçeklenir). */
+  setTransitLineVehicles(id: number, count: number): ModernActionResult {
+    const line = this.state.transitLines.find((l) => l.id === id);
+    if (!line) return { ok: false, cost: 0, reason: 'Toplu taşıma hattı bulunamadı.' };
+    const next = clamp(Math.round(count), 1, TRANSIT_MAX_VEHICLES);
+    if (next === line.vehicleCount) return { ok: true, cost: 0 };
+    line.vehicleCount = next;
+    line.upkeep = next * TRANSIT_UPKEEP_PER_VEHICLE[line.kind];
+    recomputeCityFields(this.state);
+    return { ok: true, cost: 0, count: next };
   }
 
   deleteTransitLine(id: number): ModernActionResult {
@@ -2728,7 +2762,8 @@ export class ModernGame {
       // (kayıtlı `utilityDeficits` bayrağına bağlı — kaydet/yükle determinizmi korunur)
       recomputePowerNetwork(s);
     }
-    if (newMonth && (this.fieldsDirty || s.date.m % 3 === 1)) {
+    // Toplu taşıma hatları varsa yolcu/gelir her ay tazelenir
+    if (newMonth && (this.fieldsDirty || s.date.m % 3 === 1 || s.transitLines.length > 0)) {
       recomputeCityFields(s);
       this.fieldsDirty = false;
     }
@@ -3451,6 +3486,9 @@ export class ModernGame {
         const line = s.transitLines[i];
         income += line.ticketRevenue;
         expense += line.upkeep * transitBudgetMult;
+        const hist = line.ridershipHistory ?? (line.ridershipHistory = []);
+        hist.push(line.monthlyRidership);
+        if (hist.length > 12) hist.splice(0, hist.length - 12);
       }
     }
 
@@ -3861,6 +3899,10 @@ export class ModernGame {
       },
     };
 
+    // Eski kayıtlar: güzergâhı olmayan hatlara yol/ray/su üzerinden güzergâh hesapla
+    if (state.transitLines.some((l) => !l.path)) {
+      refreshTransitRoutes(state);
+    }
     return new ModernGame(state);
   }
 

@@ -23,6 +23,7 @@ import {
   ZONE_CATALOG,
 } from './sim/catalog';
 import { ModernGame, saveCustomMap } from './sim/modernGame';
+import { transitLineCost } from './sim/transitRoutes';
 import {
   ROAD_CODE_TO_TYPE,
   ROAD_TYPE_TO_CODE,
@@ -140,22 +141,24 @@ const TRANSIT_KIND_NAMES: Record<ModernTransitKind, string> = {
   tram: 'Tramvay Hattı',
   metro: 'Metro Hattı',
   train: 'Tren Hattı',
+  ferry: 'Vapur Hattı',
 };
 
-function hasAnyRoadWithin(game: ModernGame, x: number, y: number, radius: number): boolean {
-  const { w, h, road } = game.state.grid;
-  const minY = Math.max(0, y - radius);
-  const maxY = Math.min(h - 1, y + radius);
-  const minX = Math.max(0, x - radius);
-  const maxX = Math.min(w - 1, x + radius);
-  for (let yy = minY; yy <= maxY; yy++) {
-    const row = yy * w;
-    for (let xx = minX; xx <= maxX; xx++) {
-      if (road[row + xx] > 0) return true;
-    }
-  }
-  return false;
-}
+const TRANSIT_DRAFT_COLORS: Record<ModernTransitKind, number> = {
+  bus: 0x38bdf8,
+  tram: 0x3ec49a,
+  metro: 0xa855f7,
+  train: 0xf59e0b,
+  ferry: 0x06b6d4,
+};
+
+const TRANSIT_STOP_HINT: Record<ModernTransitKind, string> = {
+  bus: 'yol karosuna tıklayın',
+  tram: 'yol karosuna tıklayın; raylar yola döşenir',
+  metro: 'yol veya boş arsaya istasyon girişi',
+  train: 'Şehir Tren Garı üzerine tıklayın',
+  ferry: 'Vapur İskelesi üzerine tıklayın',
+};
 
 /** İki nokta arasında kopuksuz (4-komşulu) karo çizgisi üretir. */
 function rasterLine4(x0: number, y0: number, x1: number, y1: number): GridPt[] {
@@ -1309,6 +1312,19 @@ export class ModernController {
     this.emit();
   }
 
+  setTransitLineVehicles(id: number, count: number): void {
+    if (!this.game) return;
+    const res = this.game.setTransitLineVehicles(id, count);
+    if (res.ok) {
+      modernSound.play('click');
+      this.renderer?.markDirty();
+    } else {
+      modernSound.play('error');
+      this.toast(res.reason ?? 'Araç sayısı değiştirilemedi.', 'err');
+    }
+    this.emit();
+  }
+
   deleteTransitLine(id: number): void {
     if (!this.game) return;
     const res = this.game.deleteTransitLine(id);
@@ -1724,6 +1740,9 @@ export class ModernController {
     if (tool.kind !== 'transit_line' || prevKind !== 'transit_line' || prevTransitKind !== tool.transitKind) {
       this.transitStops = [];
     }
+    if (tool.kind !== 'transit_line') {
+      this.renderer?.setTransitDraft?.(null);
+    }
 
     if (tool.kind !== 'inspect') {
       this.selectedBuildingId = null;
@@ -1756,7 +1775,8 @@ export class ModernController {
     if (tool.kind === 'power_line') return 'power';
     if (tool.kind === 'pipe') return 'water';
     if (tool.kind === 'transit_line') {
-      return tool.transitKind === 'metro' ? null : 'traffic';
+      // Hat aracı açıkken toplu taşıma bilgi görünümü: tüm güzergâhlar ve duraklar görünür
+      return 'transit';
     }
     if (tool.kind === 'building' && tool.buildingTypeId) {
       const def = BUILDING_CATALOG[tool.buildingTypeId];
@@ -1769,7 +1789,7 @@ export class ModernController {
       if (def.category === 'police') return 'police';
       if (def.category === 'education') return 'education';
       if (def.category === 'park') return 'land_value';
-      if (def.category === 'transit') return 'traffic';
+      if (def.category === 'transit') return 'transit';
     }
     return null;
   }
@@ -1779,7 +1799,6 @@ export class ModernController {
     const underground =
       this.tool.kind === 'pipe' ||
       this.overlay === 'water' ||
-      (this.tool.kind === 'transit_line' && this.tool.transitKind === 'metro') ||
       (this.tool.kind === 'road' && this.roadLevel < 0);
     this.renderer.setUndergroundMode(underground);
     this.renderer.setTileBuyMode(this.tool.kind === 'tile_buy');
@@ -1971,6 +1990,7 @@ export class ModernController {
       if (this.curvePoints.length === 0 && this.transitStops.length === 0) {
         this.preview = null;
         this.renderer?.setPreview(null);
+        this.renderer?.setTransitDraft?.(null);
         this.emitThrottled();
       }
     };
@@ -2480,6 +2500,9 @@ export class ModernController {
   // --- Canlı Önizleme Hesaplayıcıları ---
 
   private setLivePreview(preview: ModernPreviewState | null): void {
+    if (preview === null && this.transitStops.length === 0) {
+      this.renderer?.setTransitDraft?.(null);
+    }
     this.preview = preview;
     this.renderer?.setPreview(preview);
     this.emitThrottled();
@@ -2940,25 +2963,31 @@ export class ModernController {
     };
   }
 
-  private validateTransitStop(pt: GridPt, kind: ModernTransitKind): { valid: boolean; reason?: string } {
+  private validateTransitStop(
+    pt: GridPt,
+    kind: ModernTransitKind,
+  ): { valid: boolean; reason?: string; x: number; y: number } {
     const g = this.game!;
-    if (!g.isCellInBounds(pt.x, pt.y)) {
-      return { valid: false, reason: 'Durak harita sınırları dışında kalıyor.' };
+    const snap = g.snapTransitStop(kind, pt.x, pt.y);
+    if (!snap.ok) return { valid: false, reason: snap.reason, x: pt.x, y: pt.y };
+    return { valid: true, x: snap.x, y: snap.y };
+  }
+
+  /** Yerleştirilen duraklar arası (açık uçlu) güzergâh önbelleği. */
+  private transitPlacedPath: GridPt[] | null = null;
+  private transitPlacedKey = '';
+
+  private getTransitPlacedPath(kind: ModernTransitKind): GridPt[] | null {
+    const g = this.game!;
+    const key = `${kind}|${this.transitStops.map((p) => `${p.x},${p.y}`).join(';')}`;
+    if (key === this.transitPlacedKey) return this.transitPlacedPath;
+    this.transitPlacedKey = key;
+    this.transitPlacedPath = null;
+    if (this.transitStops.length >= 2) {
+      const res = g.previewTransitRoute(kind, this.transitStops, true);
+      if (res.ok) this.transitPlacedPath = res.path;
     }
-    if (!g.isCellUnlocked(pt.x, pt.y)) {
-      return { valid: false, reason: 'Kilitli harita karesine toplu taşıma durağı konamaz.' };
-    }
-    if (kind === 'bus' || kind === 'tram') {
-      if (!hasAnyRoadWithin(g, pt.x, pt.y, 2)) {
-        return { valid: false, reason: `${TRANSIT_KIND_NAMES[kind]} durakları yol üzerinde veya kenarında olmalıdır.` };
-      }
-    } else {
-      const idx = pt.y * g.state.grid.w + pt.x;
-      if (g.state.grid.terrain[idx] === TERRAIN_WATER) {
-        return { valid: false, reason: `${TRANSIT_KIND_NAMES[kind]} durağı su üzerine kurulamaz.` };
-      }
-    }
-    return { valid: true };
+    return this.transitPlacedPath;
   }
 
   private handleTransitStopClick(pt: GridPt): void {
@@ -2971,12 +3000,29 @@ export class ModernController {
       this.toast(check.reason ?? 'Bu konuma durak yerleştirilemez.', 'err');
       return;
     }
-    const already = this.transitStops.some((s) => s.x === pt.x && s.y === pt.y);
+    const snapped: GridPt = { x: check.x, y: check.y };
+    const first = this.transitStops[0];
+    // İlk durağa tekrar tıklamak hattı kapatır (bitirir)
+    if (this.transitStops.length >= 2 && first && first.x === snapped.x && first.y === snapped.y) {
+      this.finishTransitLine();
+      return;
+    }
+    const already = this.transitStops.some((s) => s.x === snapped.x && s.y === snapped.y);
     if (already) {
+      modernSound.play('error');
       this.toast('Bu durak zaten hatta eklendi.', 'warn');
       return;
     }
-    this.transitStops.push({ x: pt.x, y: pt.y });
+    const last = this.transitStops[this.transitStops.length - 1];
+    if (last) {
+      const seg = g.previewTransitRoute(kind, [last, snapped], true);
+      if (!seg.ok) {
+        modernSound.play('error');
+        this.toast(seg.reason.replace('Durak 1 → Durak 2', `Durak ${this.transitStops.length} → Durak ${this.transitStops.length + 1}`), 'err');
+        return;
+      }
+    }
+    this.transitStops.push(snapped);
     modernSound.play('click');
     this.setLivePreview(this.buildTransitLinePreview(pt));
     this.emit();
@@ -2986,25 +3032,76 @@ export class ModernController {
     const g = this.game!;
     const kind = this.tool.transitKind ?? 'bus';
     const curCheck = this.validateTransitStop(cursor, kind);
-    const cells: ModernPreviewCell[] = this.transitStops.map((s) => ({ x: s.x, y: s.y, valid: true }));
-    const dup = this.transitStops.some((s) => s.x === cursor.x && s.y === cursor.y);
-    if (!dup && g.isCellInBounds(cursor.x, cursor.y)) {
-      cells.push({ x: cursor.x, y: cursor.y, valid: curCheck.valid, reason: curCheck.reason });
+    const snapped: GridPt = { x: curCheck.x, y: curCheck.y };
+    const stops = this.transitStops;
+    const first = stops[0];
+    const last = stops[stops.length - 1];
+    const closesLoop = curCheck.valid && stops.length >= 2 && first.x === snapped.x && first.y === snapped.y;
+    const dup = !closesLoop && stops.some((s) => s.x === snapped.x && s.y === snapped.y);
+
+    let cursorPath: GridPt[] | null = null;
+    let reason: string | undefined = curCheck.valid ? undefined : curCheck.reason;
+    if (curCheck.valid && last && !dup && (last.x !== snapped.x || last.y !== snapped.y)) {
+      const seg = g.previewTransitRoute(kind, [last, snapped], true);
+      if (seg.ok) {
+        cursorPath = seg.path;
+      } else {
+        reason = seg.reason.replace('Durak 1 → Durak 2', `Durak ${stops.length} → Durak ${stops.length + 1}`);
+      }
     }
-    const baseCost = kind === 'metro' ? 3_200 : kind === 'train' ? 2_500 : kind === 'tram' ? 1_400 : 600;
-    const perStop = kind === 'metro' ? 600 : kind === 'train' ? 500 : kind === 'tram' ? 300 : 150;
-    const stopCount = Math.max(2, this.transitStops.length + (curCheck.valid && !dup ? 1 : 0));
-    const estCost = baseCost + stopCount * perStop;
+    if (dup) reason = 'Bu durak zaten hatta eklendi.';
+    const cursorOk = curCheck.valid && !dup && (stops.length === 0 || cursorPath !== null || closesLoop);
+
+    // Kapanış bölümü (hat döngüsü: son durak → ilk durak)
+    let closingPath: GridPt[] | null = null;
+    if (stops.length >= 1 && first) {
+      const tail = cursorOk && !closesLoop ? snapped : last;
+      if (tail && (tail.x !== first.x || tail.y !== first.y) && (stops.length >= 2 || cursorOk)) {
+        const seg = g.previewTransitRoute(kind, [tail, first], true);
+        if (seg.ok) closingPath = seg.path;
+      }
+    }
+
+    const placedPath = this.getTransitPlacedPath(kind);
+    this.renderer?.setTransitDraft?.({
+      kind,
+      color: TRANSIT_DRAFT_COLORS[kind],
+      stops: stops.map((p) => ({ x: p.x, y: p.y })),
+      path: placedPath,
+      cursorPath: cursorOk ? cursorPath : null,
+      closingPath,
+      cursor: g.isCellInBounds(snapped.x, snapped.y) ? snapped : null,
+      cursorValid: cursorOk,
+    });
+
+    // Maliyet tahmini: durak + yeni ray/tünel karoları
+    const stopCount = Math.max(2, stops.length + (cursorOk && !closesLoop ? 1 : 0));
+    let trackCells = 0;
+    if (kind === 'train' || kind === 'tram' || kind === 'metro') {
+      const seen = new Set<string>();
+      for (const arr of [placedPath, cursorOk ? cursorPath : null, closingPath]) {
+        if (!arr) continue;
+        for (const p of arr) seen.add(`${p.x},${p.y}`);
+      }
+      trackCells = seen.size;
+    }
+    const estCost = transitLineCost(kind, stopCount, trackCells);
+    const name = TRANSIT_KIND_NAMES[kind];
     const hint =
-      this.transitStops.length >= 2
-        ? `${TRANSIT_KIND_NAMES[kind]} · ${this.transitStops.length} durak (Sağ tık / Enter: Bitir)`
-        : `${TRANSIT_KIND_NAMES[kind]} · ${this.transitStops.length} durak (En az 2 durak tıklayın)`;
+      stops.length === 0
+        ? `${name} · ilk durağı seçin (${TRANSIT_STOP_HINT[kind]})`
+        : closesLoop
+          ? `${name} · ${stops.length} durak — tıkla: hattı kapat ve bitir`
+          : stops.length >= 2
+            ? `${name} · ${stops.length} durak (Sağ tık / Enter: Bitir · Esc: İptal)`
+            : `${name} · ${stops.length} durak (en az 2 durak · Esc: İptal)`;
     return {
       kind: kind === 'metro' ? 'pipe' : 'power_line',
-      cells,
+      cells:
+        g.isCellInBounds(snapped.x, snapped.y) ? [{ x: snapped.x, y: snapped.y, valid: cursorOk, reason }] : [],
       cost: estCost,
       label: hint,
-      invalidReason: !curCheck.valid ? curCheck.reason : undefined,
+      invalidReason: cursorOk ? undefined : reason,
     };
   }
 

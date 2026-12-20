@@ -47,7 +47,8 @@ export type ModernOverlay =
   | 'health'
   | 'fire'
   | 'police'
-  | 'education';
+  | 'education'
+  | 'transit';
 
 export type ModernAlertKind =
   | 'no_power'
@@ -94,7 +95,7 @@ export type ModernEducationLevel = 'primary' | 'high_school' | 'university' | 'l
 
 export type ModernLoanId = 'loan_short' | 'loan_infra' | 'loan_metro';
 
-export type ModernTransitKind = 'bus' | 'tram' | 'metro' | 'train';
+export type ModernTransitKind = 'bus' | 'tram' | 'metro' | 'train' | 'ferry';
 
 export type ModernIntersectionMode = 'signal' | 'priority' | 'roundabout';
 
@@ -419,6 +420,24 @@ export interface ModernTransitLine {
   monthlyRidership: number;
   ticketRevenue: number;
   upkeep: number;
+  /** Kapalı döngü güzergâh karoları (ilk durak → … → son durak → ilk durak). */
+  path?: ModernTransitStop[];
+  /** Her durağın `path` içindeki indeksi. */
+  stopPathIdx?: number[];
+  /** Döngü uzunluğu (karo). */
+  routeLength?: number;
+  /** Güzergâh her değiştiğinde artar (çizim önbelleği için). */
+  routeRev?: number;
+  /** Otobüs/tramvay güzergâhının hesaplandığı yol ağı imzası. */
+  roadSig?: number;
+  /** Hat çalışamıyorsa Türkçe gerekçe (yol koptu, gar yıkıldı…). */
+  broken?: string;
+  /** Aylık taşıma kapasitesi (yolcu). */
+  capacity?: number;
+  /** Yürüme mesafesindeki sakin + çalışan sayısı. */
+  catchment?: number;
+  /** Son aylardaki yolcu sayıları (en yeni sonda, en fazla 12). */
+  ridershipHistory?: number[];
 }
 
 export interface ModernTransitTransferHub {

@@ -217,6 +217,7 @@ const OVERLAY_LIST: readonly OverlayMeta[] = [
   { id: 'fire', label: 'İtfaiye', low: 'Riskli', high: 'Güvenli', gradient: 'linear-gradient(90deg, #222c40, #e86a4a)' },
   { id: 'police', label: 'Polis', low: 'Düşük', high: 'Asayiş Tam', gradient: 'linear-gradient(90deg, #222c40, #4e8df5)' },
   { id: 'education', label: 'Eğitim', low: 'Okulsuz', high: 'Yüksek Kapsama', gradient: 'linear-gradient(90deg, #222c40, #6dc4e8)' },
+  { id: 'transit', label: 'Toplu Taşıma', low: 'Otobüs · Tramvay', high: 'Metro · Tren · Vapur', gradient: 'linear-gradient(90deg, #38bdf8, #3ec49a, #a855f7, #f59e0b, #06b6d4)' },
 ];
 
 const MAP_CONNECTIONS: Record<ModernMapId, readonly string[]> = {
@@ -257,7 +258,16 @@ const TRANSIT_LINE_KINDS: readonly { kind: ModernTransitKind; icon: string; labe
   { kind: 'tram', icon: '🚊', label: 'Tramvay Hattı', short: 'Tramvay' },
   { kind: 'metro', icon: '🚇', label: 'Metro Hattı', short: 'Metro' },
   { kind: 'train', icon: '🚆', label: 'Tren Hattı', short: 'Tren' },
+  { kind: 'ferry', icon: '⛴', label: 'Vapur Hattı', short: 'Vapur' },
 ];
+
+const TRANSIT_KIND_REQUIREMENT: Record<ModernTransitKind, string> = {
+  bus: 'Durakları yol karolarına tıklayın; otobüs gerçek yol ağını izler.',
+  tram: 'Durakları yollara tıklayın; tramvay rayı kullandığı yollara döşenir (otoyola giremez).',
+  metro: 'İstasyon girişlerini yol veya boş arsaya koyun; tünel yeraltından geçer.',
+  train: 'Önce Şehir Tren Garı kurun; garlara tıklayın, aralarına demiryolu döşenir.',
+  ferry: 'Önce kıyıya Vapur İskelesi kurun; iskelelere tıklayın, vapur su yolunu izler.',
+};
 
 export function ModernApp() {
   useModernCtl();
@@ -2236,6 +2246,7 @@ function TransitDrawer() {
     tram: '🚊',
     metro: '🚇',
     train: '🚆',
+    ferry: '⛴',
   };
 
   return (
@@ -2316,10 +2327,22 @@ function TransitDrawer() {
           </div>
         </div>
 
+        <button
+          type="button"
+          class={'mod-submode-btn' + (modernCtl.overlay === 'transit' ? ' active' : '')}
+          onClick={() => modernCtl.setOverlay(modernCtl.overlay === 'transit' ? 'none' : 'transit')}
+        >
+          🗺 Hat Görünümü {modernCtl.overlay === 'transit' ? '(Açık)' : '(Kapalı)'}
+        </button>
+
         {isDrawing && (
           <div class="mod-tile-box" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
             <div style={{ fontSize: '11.5px', fontWeight: 700 }}>
               Durak seçimi: {modernCtl.transitStops.length} durak eklendi
+            </div>
+            <div class="mod-setup-hint">
+              {TRANSIT_KIND_REQUIREMENT[modernCtl.tool.transitKind ?? 'bus']} İlk durağa tekrar tıklamak hattı
+              kapatır.
             </div>
             <div class="mod-insp-actions">
               <button
@@ -2380,14 +2403,58 @@ function TransitDrawer() {
                       </button>
                     </div>
                   </div>
+                  {line.broken && <div class="mod-line-broken">⚠ {line.broken}</div>}
                   <div class="mod-line-stats">
-                    <span>{line.stops.length} durak · {line.vehicleCount} araç</span>
+                    <span>
+                      {line.stops.length} durak · {Math.round(line.routeLength ?? 0)} karo güzergâh
+                    </span>
                     <span class="mod-sky">{fmtNum(line.monthlyRidership)} yolcu/ay</span>
+                  </div>
+                  <div class="mod-line-stats">
+                    <span class="mod-line-veh">
+                      <button
+                        type="button"
+                        class="mod-mini-btn"
+                        title="Araç azalt"
+                        disabled={line.vehicleCount <= 1}
+                        onClick={() => modernCtl.setTransitLineVehicles(line.id, line.vehicleCount - 1)}
+                      >
+                        −
+                      </button>
+                      <span>{line.vehicleCount} araç</span>
+                      <button
+                        type="button"
+                        class="mod-mini-btn"
+                        title="Araç ekle"
+                        disabled={line.vehicleCount >= 16}
+                        onClick={() => modernCtl.setTransitLineVehicles(line.id, line.vehicleCount + 1)}
+                      >
+                        +
+                      </button>
+                    </span>
+                    <span title="Aylık yolcu / aylık taşıma kapasitesi">
+                      Doluluk %
+                      {line.capacity && line.capacity > 0
+                        ? Math.min(100, Math.round((line.monthlyRidership / line.capacity) * 100))
+                        : 0}
+                    </span>
+                  </div>
+                  <div class="mod-line-stats">
+                    <span title="Durakların yürüme mesafesindeki sakin ve çalışan sayısı">
+                      🚶 {fmtNum(line.catchment ?? 0)} kişi yürüme mesafesinde
+                    </span>
                   </div>
                   <div class="mod-line-stats">
                     <span class="mod-pos">Bilet +{fmtMoney(line.ticketRevenue)}</span>
                     <span class="mod-neg">Bakım −{fmtMoney(line.upkeep)}</span>
+                    <span class={line.ticketRevenue - line.upkeep >= 0 ? 'mod-pos' : 'mod-neg'}>
+                      Net {line.ticketRevenue - line.upkeep >= 0 ? '+' : '−'}
+                      {fmtMoney(Math.abs(line.ticketRevenue - line.upkeep))}
+                    </span>
                   </div>
+                  {line.ridershipHistory && line.ridershipHistory.length > 1 && (
+                    <TransitSparkline values={line.ridershipHistory} color={line.color} />
+                  )}
                 </div>
               ))}
             </div>
@@ -2395,6 +2462,17 @@ function TransitDrawer() {
         </div>
       </div>
     </aside>
+  );
+}
+
+function TransitSparkline({ values, color }: { values: number[]; color: string }) {
+  const max = Math.max(1, ...values);
+  return (
+    <div class="mod-line-spark" title={`Son ${values.length} ay yolcu: ${values.map((v) => fmtNum(v)).join(' · ')}`}>
+      {values.map((v, i) => (
+        <span key={i} style={{ height: `${Math.max(6, Math.round((v / max) * 100))}%`, background: color }} />
+      ))}
+    </div>
   );
 }
 
@@ -2977,6 +3055,38 @@ function ModernOverlayLegend() {
   const meta = OVERLAY_LIST.find((o) => o.id === modernCtl.overlay);
   if (!meta) return null;
   const hasSubtray = modernCtl.activeCategory !== null && modernCtl.activeCategory !== 'bulldoze';
+  if (meta.id === 'transit') {
+    const lines = modernCtl.game?.state.transitLines ?? [];
+    return (
+      <div class={'mod-legend-chip' + (hasSubtray ? ' with-subtray' : '')}>
+        <div class="mod-legend-head">
+          <span>Katman: {meta.label}</span>
+          <button
+            class="mod-close-btn"
+            style={{ width: '20px', height: '20px', fontSize: '11px' }}
+            onClick={() => modernCtl.setOverlay('none')}
+          >
+            ✕
+          </button>
+        </div>
+        {lines.length === 0 ? (
+          <div class="mod-legend-ends">
+            <span>Henüz hat yok</span>
+          </div>
+        ) : (
+          <div class="mod-transit-legend">
+            {lines.slice(0, 6).map((l) => (
+              <div key={l.id} class="mod-transit-legend-row">
+                <span class="mod-color-dot" style={{ background: l.broken ? '#e85468' : l.color }} />
+                <span>{l.name}</span>
+                <span class="mod-sky">{fmtNum(l.monthlyRidership)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div class={'mod-legend-chip' + (hasSubtray ? ' with-subtray' : '')}>
@@ -3418,7 +3528,7 @@ function ModernSubTray() {
       leftModes: (
         <div class="mod-submodes">
           <div class="mod-submode-row">
-            {TRANSIT_LINE_KINDS.slice(0, 2).map((tk) => (
+            {TRANSIT_LINE_KINDS.slice(0, 3).map((tk) => (
               <button
                 key={tk.kind}
                 type="button"
@@ -3426,7 +3536,7 @@ function ModernSubTray() {
                   'mod-submode-btn' +
                   (t.kind === 'transit_line' && t.transitKind === tk.kind ? ' active' : '')
                 }
-                title={`${tk.label} çiz (2+ durak tıkla, Enter veya sağ tıkla bitir)`}
+                title={`${tk.label} çiz — ${TRANSIT_KIND_REQUIREMENT[tk.kind]} (Enter / sağ tık: bitir, Esc: iptal)`}
                 onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
               >
                 {tk.icon} {tk.label}
@@ -3434,7 +3544,7 @@ function ModernSubTray() {
             ))}
           </div>
           <div class="mod-submode-row">
-            {TRANSIT_LINE_KINDS.slice(2).map((tk) => (
+            {TRANSIT_LINE_KINDS.slice(3).map((tk) => (
               <button
                 key={tk.kind}
                 type="button"
@@ -3442,12 +3552,20 @@ function ModernSubTray() {
                   'mod-submode-btn' +
                   (t.kind === 'transit_line' && t.transitKind === tk.kind ? ' active' : '')
                 }
-                title={`${tk.label} çiz (2+ durak tıkla, Enter veya sağ tıkla bitir)`}
+                title={`${tk.label} çiz — ${TRANSIT_KIND_REQUIREMENT[tk.kind]} (Enter / sağ tık: bitir, Esc: iptal)`}
                 onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
               >
                 {tk.icon} {tk.label}
               </button>
             ))}
+            <button
+              type="button"
+              class={'mod-submode-btn' + (modernCtl.overlay === 'transit' ? ' active' : '')}
+              title="Toplu taşıma bilgi görünümü: tüm hatlar, duraklar ve araçlar"
+              onClick={() => modernCtl.setOverlay(modernCtl.overlay === 'transit' ? 'none' : 'transit')}
+            >
+              🗺
+            </button>
             <button
               type="button"
               class={'mod-submode-btn' + (modernCtl.drawer === 'transit' ? ' active' : '')}

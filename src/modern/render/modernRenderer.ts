@@ -49,6 +49,18 @@ import {
   type LampSpot,
   type NightLightingTextures,
 } from './modernLighting';
+import {
+  ModernTransitView,
+  TRANSIT_SPEED,
+  advanceMover,
+  buildRouteGeom,
+  initMover,
+  parseLineColor,
+  sampleRoute,
+  type RouteSample,
+  type TransitDraft,
+  type TransitRouteGeom,
+} from './modernTransit';
 import type { IModernRenderer, ModernFollowedVehicle, ModernPreviewState } from './modernRenderTypes';
 import {
   hasRoadCrossing,
@@ -231,7 +243,7 @@ interface RuntimeTransitStop {
 interface RuntimeTransitLine {
   id: number;
   name?: string;
-  kind: 'bus' | 'tram' | 'metro' | 'train';
+  kind: 'bus' | 'tram' | 'metro' | 'train' | 'ferry';
   color?: string | number;
   stops: RuntimeTransitStop[];
   vehicleCount?: number;
@@ -332,9 +344,18 @@ interface TransitVehicleAgent {
   id: number;
   lineId: number;
   lineName: string;
-  kind: 'bus' | 'tram' | 'metro' | 'train';
+  kind: 'bus' | 'tram' | 'metro' | 'train' | 'ferry';
   stops: RuntimeTransitStop[];
+  /** Son geçilen durak indeksi (takip halkası sıradaki durağı buradan bulur). */
   segIdx: number;
+  /** Güzergâh geometrisi (yol/ray/su üzerinden), mesafe, durak bekleme süresi. */
+  geom: TransitRouteGeom | null;
+  dist: number;
+  dwell: number;
+  nextStop: number;
+  color: number;
+  /** Tren vagonları (ilk sprite lokomotif). */
+  cars: Sprite[];
   t: number;
   speed: number;
   speedKmh: number;
@@ -726,20 +747,6 @@ function multiplyColor(a: number, b: number): number {
   const g = Math.round((((a >> 8) & 255) * ((b >> 8) & 255)) / 255);
   const bl = Math.round(((a & 255) * (b & 255)) / 255);
   return (r << 16) | (g << 8) | bl;
-}
-
-/**
- * 2:1 izometrik ızgara uzayında hareket vektörünün tam 90° sağına (ekran uzayında sağ şerit!) ofset üretir:
- *  - SE (+1,  0) -> ( 0, +lane) [ekran aşağı-sol = sürücünün sağı]
- *  - NW (-1,  0) -> ( 0, -lane) [ekran yukarı-sağ = sürücünün sağı]
- *  - SW ( 0, +1) -> (-lane,  0) [ekran yukarı-sol = sürücünün sağı]
- *  - NE ( 0, -1) -> (+lane,  0) [ekran aşağı-sağ = sürücünün sağı]
- */
-function computeRightLaneOffset(dx: number, dy: number, laneDist: number): { gx: number; gy: number } {
-  const len = Math.hypot(dx, dy);
-  if (len < 1e-4) return { gx: 0, gy: 0 };
-  const inv = laneDist / len;
-  return { gx: -dy * inv, gy: dx * inv };
 }
 
 function parseColorNumber(c: string | number | undefined, fallback: number): number {
@@ -1732,6 +1739,9 @@ export class ModernRenderer implements IModernRenderer {
   private readonly wetRoadSheenLayer = new Graphics();
   private readonly forestLayer = new Container();
   private readonly transitLayer = new Graphics();
+  private readonly transitView = new ModernTransitView();
+  private transitSigTimer = 0;
+  private lastTransitQuickSig = '';
   private readonly overlayLayer = new Container();
   private readonly undergroundVeilLayer = new Graphics();
   private readonly pipeLayer = new Container();
@@ -1982,6 +1992,7 @@ export class ModernRenderer implements IModernRenderer {
       this.wetRoadSheenLayer,
       this.forestLayer,
       this.transitLayer,
+      this.transitView.groundLayer,
       this.overlayLayer,
       this.undergroundVeilLayer,
       this.pipeLayer,
@@ -1992,6 +2003,7 @@ export class ModernRenderer implements IModernRenderer {
       this.objectsLayer,
       this.constructionLayer,
       this.wireLayer,
+      this.transitView.routeLayer,
       this.staticNightLightsLayer,
       this.vehicleLightsLayer,
       this.districtLabelLayer,
@@ -2113,6 +2125,9 @@ export class ModernRenderer implements IModernRenderer {
     if (this.overlay === overlay) return;
     const wasPipeView = this.isPipeViewActive();
     const wasPower = this.overlay === 'power';
+    if ((this.overlay === 'transit') !== (overlay === 'transit')) {
+      this.dirtyTransit = true;
+    }
     this.overlay = overlay;
     this.markAllChunkFlags('overlayBuilt');
     if (wasPower !== (overlay === 'power')) {
@@ -2248,6 +2263,9 @@ export class ModernRenderer implements IModernRenderer {
     this.objectsLayer.tint = obj;
     this.constructionLayer.tint = obj;
     this.wireLayer.tint = obj;
+    // Toplu taşıma zemin katmanı (raylar, duraklar, iskeleler, vapurlar) gün ışığıyla tonlanır;
+    // güzergâh/bilgi görünümü katmanı (routeLayer) arayüz gibi derecelendirme dışında kalır.
+    this.transitView.groundLayer.tint = obj;
     // Yağmur/kar/sis perdesi gece beyaz kalıp sahneyi yıkamasın
     this.weatherLayer.tint = mixColor(grade, 0xffffff, 0.35);
   }
@@ -2632,7 +2650,16 @@ export class ModernRenderer implements IModernRenderer {
       this.rebuildDistricts();
     }
 
-    // 4. Toplu taşıma rota çizgileri & durakları (yalnızca dirty)
+    // 4. Toplu taşıma rota çizgileri & durakları (yalnızca dirty; sim güzergâh tazelemesini yarım saniyede bir yakala)
+    this.transitSigTimer += dt;
+    if (this.transitSigTimer >= 0.5) {
+      this.transitSigTimer = 0;
+      const qs = ModernTransitView.lineSignature(this.game.state);
+      if (qs !== this.lastTransitQuickSig) {
+        this.lastTransitQuickSig = qs;
+        this.dirtyTransit = true;
+      }
+    }
     if (this.dirtyTransit) {
       this.dirtyTransit = false;
       this.rebuildTransitLines();
@@ -5878,181 +5905,127 @@ export class ModernRenderer implements IModernRenderer {
   // --- Toplu Taşıma Hatları, Duraklar & Hareketli Otobüs/Tramvay (Aşama C — Çalışma Zamanı Güvenli) ---
 
   private rebuildTransitLines(): void {
-    const ext = this.game.state as unknown as RuntimeStateExt;
-    const lines = ext.transitLines;
-    const hubCells = ext.transitTransfers?.hubCells;
     const underground = this.isPipeViewActive();
-
-    const sigParts: string[] = [underground ? 'u' : 's'];
-    if (lines && lines.length > 0) {
-      for (let i = 0; i < lines.length; i++) {
-        const l = lines[i];
-        let stopKey = '';
-        if (l.stops) {
-          for (let j = 0; j < l.stops.length; j++) {
-            stopKey += `${l.stops[j].x},${l.stops[j].y};`;
-          }
-        }
-        sigParts.push(`${l.id}:${l.kind}:${l.name ?? ''}:${l.color ?? ''}:${l.vehicleCount ?? ''}:${stopKey}`);
-      }
+    const showRoutes = this.overlay === 'transit';
+    if (this.lastTransitSig === '') {
+      // Görünüm sıfırlandı (harita/oyun değişti, yeraltı modu vb.) — modül önbelleğini temizle
+      this.transitView.resetCache();
+      this.lastTransitSig = 'built';
     }
-    if (hubCells && hubCells.length > 0) {
-      let hubKey = 'H:';
-      for (let i = 0; i < hubCells.length; i++) {
-        const hc = hubCells[i];
-        hubKey += `${hc.x},${hc.y},${hc.modes ?? 2};`;
-      }
-      sigParts.push(hubKey);
-    }
-    const sig = sigParts.join('|');
-    if (sig === this.lastTransitSig) return;
-    this.lastTransitSig = sig;
-
-    const g = this.transitLayer;
-    g.clear();
+    this.transitLayer.clear();
+    const linesChanged = this.transitView.rebuild(this.game.state, { showRoutes, underground });
+    if (!linesChanged && this.transitVehicles.length > 0) return;
     this.clearTransitVehicles();
 
-    const hasLines = Boolean(lines && lines.length > 0);
-    const hasHubs = Boolean(hubCells && hubCells.length > 0);
-    if (!hasLines && !hasHubs) return;
-
-    if (lines) {
-      for (let li = 0; li < lines.length; li++) {
-        const line = lines[li];
-        if (!line.stops || line.stops.length < 2) continue;
-        const defaultCol =
-          line.kind === 'bus'
-            ? 0x38bdf8
-            : line.kind === 'tram'
-              ? 0x3ec49a
-              : line.kind === 'metro'
-                ? 0xa855f7
-                : 0xf59e0b;
-        const col = parseColorNumber(line.color, defaultCol);
-        const isMetro = line.kind === 'metro';
-        const lineAlpha = isMetro ? (underground ? 0.92 : 0.36) : 0.78;
-        const stops = line.stops;
-        const closed = stops.length >= 3;
-        const segCount = closed ? stops.length : stops.length - 1;
-
-        // Koyu kontur altı (harita üzerinde net okunurluk)
-        for (let si = 0; si < segCount; si++) {
-          const a = stops[si];
-          const b = stops[(si + 1) % stops.length];
-          const x0 = isoX(a.x + 0.5, a.y + 0.5);
-          const y0 = isoY(a.x + 0.5, a.y + 0.5);
-          const x1 = isoX(b.x + 0.5, b.y + 0.5);
-          const y1 = isoY(b.x + 0.5, b.y + 0.5);
-          if (isMetro && !underground) {
-            drawDashedLine(g, x0, y0, x1, y1, 8, 6);
-          } else {
-            g.moveTo(x0, y0).lineTo(x1, y1);
+    const ext = this.game.state as unknown as RuntimeStateExt;
+    const lines = ext.transitLines;
+    if (!lines || lines.length === 0) return;
+    const state = this.game.state;
+    for (let li = 0; li < lines.length; li++) {
+      const line = state.transitLines[li];
+      if (!line || !line.stops || line.stops.length < 2 || line.broken) continue;
+      const spec = TRANSIT_SPEED[line.kind];
+      const geom = buildRouteGeom(line, state.grid, spec.lane);
+      if (!geom) continue;
+      const vehCount = clamp(line.vehicleCount || 1, 1, 16);
+      const lineName = line.name?.trim() || `Hat ${line.id}`;
+      const color = parseLineColor(line.color, line.kind);
+      const needsSprite = line.kind === 'bus' || line.kind === 'tram' || line.kind === 'train';
+      for (let vi = 0; vi < vehCount; vi++) {
+        const sp = new Sprite(Texture.EMPTY);
+        sp.anchor.set(0.5, 0.82);
+        sp.visible = false;
+        if (needsSprite) this.vehiclesLayer.addChild(sp);
+        const cars: Sprite[] = [];
+        if (line.kind === 'train') {
+          for (let c = 0; c < 2; c++) {
+            const cs = new Sprite(Texture.EMPTY);
+            cs.anchor.set(0.5, 0.82);
+            cs.visible = false;
+            this.vehiclesLayer.addChild(cs);
+            cars.push(cs);
           }
         }
-        g.stroke({ width: 5.2, color: 0x0f172a, alpha: lineAlpha * 0.7, cap: 'round', join: 'round' });
-
-        // Renkli ana hat çizgisi
-        for (let si = 0; si < segCount; si++) {
-          const a = stops[si];
-          const b = stops[(si + 1) % stops.length];
-          const x0 = isoX(a.x + 0.5, a.y + 0.5);
-          const y0 = isoY(a.x + 0.5, a.y + 0.5);
-          const x1 = isoX(b.x + 0.5, b.y + 0.5);
-          const y1 = isoY(b.x + 0.5, b.y + 0.5);
-          if (isMetro && !underground) {
-            drawDashedLine(g, x0, y0, x1, y1, 8, 6);
-          } else {
-            g.moveTo(x0, y0).lineTo(x1, y1);
-          }
-        }
-        g.stroke({ width: 2.8, color: col, alpha: lineAlpha, cap: 'round', join: 'round' });
-
-        // Durak noktaları
-        for (let si = 0; si < stops.length; si++) {
-          const s = stops[si];
-          const sx = isoX(s.x + 0.5, s.y + 0.5);
-          const sy = isoY(s.x + 0.5, s.y + 0.5);
-          g.circle(sx, sy, 5.2)
-            .fill({ color: 0xffffff, alpha: lineAlpha })
-            .stroke({ width: 2.2, color: col, alpha: 0.95 });
-        }
-
-        // Hat üzerinde hareketli otobüs/tramvay/tren araçları
-        if (!isMetro) {
-          const vehCount = clamp(line.vehicleCount ?? Math.min(3, Math.max(1, Math.floor(stops.length / 2))), 1, 4);
-          const lineName = line.name?.trim() || `Hat ${line.id}`;
-          for (let vi = 0; vi < vehCount; vi++) {
-            const sp = new Sprite(Texture.EMPTY);
-            sp.anchor.set(0.5, 0.82);
-            this.vehiclesLayer.addChild(sp);
-            const id = this.nextVehicleId++;
-            const vKind: VehicleKind = line.kind === 'tram' || line.kind === 'train' ? 'tram' : 'bus';
-            const meta = buildVehicleMeta(id, vKind, lineName);
-            const s0 = stops[0];
-            const initSegIdx = Math.floor((vi / vehCount) * segCount) % segCount;
-            const segA = stops[initSegIdx % stops.length];
-            const segB = stops[(initSegIdx + 1) % stops.length];
-            const initLaneDist = line.kind === 'train' ? 0.08 : 0.16;
-            const initLane = computeRightLaneOffset(segB.x - segA.x, segB.y - segA.y, initLaneDist);
-            const sx0 = isoX(s0.x + 0.5 + initLane.gx, s0.y + 0.5 + initLane.gy);
-            const sy0 = isoY(s0.x + 0.5 + initLane.gx, s0.y + 0.5 + initLane.gy);
-            this.transitVehicles.push({
-              id,
-              lineId: line.id,
-              lineName,
-              kind: line.kind,
-              stops,
-              segIdx: initSegIdx,
-              t: (vi / vehCount) % 1,
-              speed: line.kind === 'train' ? 2.6 : line.kind === 'tram' ? 1.8 : 1.5,
-              speedKmh: line.kind === 'train' ? 58 : line.kind === 'tram' ? 36 : 32,
-              curGx: s0.x + 0.5 + initLane.gx,
-              curGy: s0.y + 0.5 + initLane.gy,
-              screenX: sx0,
-              screenY: sy0,
-              visible: false,
-              sprite: sp,
-              texKey: '',
-              dir: this.deltaToDir(segB.x - segA.x, segB.y - segA.y),
-              citizenName: meta.citizenName,
-              roleLabel: meta.roleLabel,
-              originLabel: `${lineName} · Durak 1`,
-              destLabel: `${lineName} · Durak ${stops.length}`,
-              laneGx: initLane.gx,
-              laneGy: initLane.gy,
-            });
-          }
-        }
-      }
-    }
-
-    // Çok-Modlu Aktarma Merkezleri: zarif çift halkalı parlayan Adaçayı + Kehribar aktarma düğümü (sıfır karmaşa!)
-    if (hubCells && hubCells.length > 0) {
-      for (let i = 0; i < hubCells.length; i++) {
-        const hub = hubCells[i];
-        const hx = isoX(hub.x + 0.5, hub.y + 0.5);
-        const hy = isoY(hub.x + 0.5, hub.y + 0.5);
-        const boost = hub.modes && hub.modes >= 3 ? 1.12 : 1.0;
-
-        // Yumuşak Adaçayı dış parıltı halesi
-        g.ellipse(hx, hy, 22 * boost, 11 * boost).fill({ color: ACCENT_SAGE, alpha: 0.16 });
-        // Koyu kontur altı (her zemin üzerinde net okunurluk)
-        g.ellipse(hx, hy, 16.5 * boost, 8.25 * boost).stroke({ width: 4.2, color: 0x0f172a, alpha: 0.72 });
-        // Dış Adaçayı (#3ec49a) aktarma halkası
-        g.ellipse(hx, hy, 16.5 * boost, 8.25 * boost).stroke({ width: 2.3, color: ACCENT_SAGE, alpha: 0.96 });
-        // İç Kehribar (#f0b44c) aktarma halkası
-        g.ellipse(hx, hy, 10.5 * boost, 5.25 * boost)
-          .fill({ color: ACCENT_AMBER, alpha: 0.2 })
-          .stroke({ width: 2.1, color: ACCENT_AMBER, alpha: 0.96 });
-        // Parlayan aktarma çekirdeği
-        g.circle(hx, hy, 3.2).fill({ color: 0xfff6d6, alpha: 0.98 });
+        const id = this.nextVehicleId++;
+        const vKind: VehicleKind = line.kind === 'bus' ? 'bus' : 'tram';
+        const meta = buildVehicleMeta(id, vKind, lineName);
+        const agent: TransitVehicleAgent = {
+          id,
+          lineId: line.id,
+          lineName,
+          kind: line.kind,
+          stops: line.stops,
+          segIdx: 0,
+          geom,
+          dist: 0,
+          dwell: 0,
+          nextStop: 1,
+          color,
+          cars,
+          t: 0,
+          speed: spec.tps,
+          speedKmh: spec.kmh,
+          curGx: line.stops[0].x + 0.5,
+          curGy: line.stops[0].y + 0.5,
+          screenX: 0,
+          screenY: 0,
+          visible: false,
+          sprite: sp,
+          texKey: '',
+          dir: 'se',
+          citizenName: meta.citizenName,
+          roleLabel: meta.roleLabel,
+          originLabel: '',
+          destLabel: '',
+          laneGx: 0,
+          laneGy: 0,
+        };
+        initMover(agent, vi / vehCount);
+        agent.originLabel = `${lineName} · Durak ${agent.segIdx + 1}`;
+        agent.destLabel = `${lineName} · Durak ${agent.nextStop + 1}`;
+        this.transitVehicles.push(agent);
       }
     }
   }
 
+  /** Hat çizimi sırasında güzergâh taslağını gösterir (null = gizle). */
+  setTransitDraft(draft: TransitDraft | null): void {
+    this.transitView.setDraft(draft);
+  }
+
+  /** Grid hücresinin ekran (client) koordinatı — test/otomasyon için. */
+  gridToClient(gx: number, gy: number): { x: number; y: number } {
+    const rect = this.app.canvas.getBoundingClientRect();
+    const sc = this.world.scale.x;
+    return {
+      x: rect.left + this.world.x + isoX(gx + 0.5, gy + 0.5) * sc,
+      y: rect.top + this.world.y + isoY(gx + 0.5, gy + 0.5) * sc,
+    };
+  }
+
+  private readonly transitSample: RouteSample = { gx: 0, gy: 0, dx: 0, dy: 0, lo: 0, hi: 0, t: 0, lift: 0 };
+
+  /**
+   * Toplu taşıma aracının güzergâh örneğindeki ekran yüksekliği: otobüs/tramvay yol katmanını
+   * (üst geçit / alttaki yol, viyadük tabliyesi, tünel) genel trafikle aynı yardımcıyla izler.
+   */
+  private transitLiftAt(tv: TransitVehicleAgent, smp: RouteSample): { liftPx: number; inTunnel: boolean } {
+    const grid = this.game.state.grid;
+    const geom = tv.geom!;
+    const terrain = terrainLiftPx(grid, smp.gx, smp.gy);
+    if (tv.kind !== 'bus' && tv.kind !== 'tram') return { liftPx: terrain, inTunnel: false };
+    const a = geom.cells[smp.lo];
+    const b = geom.cells[smp.hi];
+    if (a < 0 || b < 0) return { liftPx: terrain, inTunnel: false };
+    vehicleRoadLift(grid, a, b, smp.t, this.vehicleLiftScratch);
+    return { liftPx: this.vehicleLiftScratch.liftPx + terrain, inTunnel: this.vehicleLiftScratch.inTunnel };
+  }
+
   private updateTransitVehicles(dt: number, visBounds: ModernWorldBounds): void {
+    this.transitView.beginFrame();
     if (this.transitVehicles.length === 0) return;
     const pipeView = this.isPipeViewActive();
+    const showRoutes = this.overlay === 'transit';
     const simPaused = this.game.state.paused || this.game.state.speed === 0;
     const speedMult = simPaused
       ? 0
@@ -6061,103 +6034,93 @@ export class ModernRenderer implements IModernRenderer {
         : this.game.state.speed === 2
           ? 1.35
           : 1.0;
+    const smp = this.transitSample;
 
     for (let i = 0; i < this.transitVehicles.length; i++) {
       const tv = this.transitVehicles[i];
-      const stops = tv.stops;
-      if (stops.length < 2) continue;
-      const closed = stops.length >= 3;
-      const segCount = closed ? stops.length : stops.length - 1;
-      const a = stops[tv.segIdx % stops.length];
-      const b = stops[(tv.segIdx + 1) % stops.length];
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.max(1, Math.hypot(dx, dy));
-
-      if (speedMult > 0) {
-        tv.t += (dt * tv.speed * speedMult) / dist;
-        if (tv.t >= 1) {
-          tv.t -= 1;
-          tv.segIdx = (tv.segIdx + 1) % segCount;
-          const nextIdxA = tv.segIdx % stops.length;
-          const nextIdxB = (tv.segIdx + 1) % stops.length;
-          tv.originLabel = `${tv.lineName} · Durak ${nextIdxA + 1}`;
-          tv.destLabel = `${tv.lineName} · Durak ${nextIdxB + 1}`;
-        }
-        tv.speedKmh = Math.round(tv.kind === 'train' ? 62 : tv.kind === 'tram' ? 38 : 34);
-      } else {
-        tv.speedKmh = 0;
+      const geom = tv.geom;
+      if (!geom) continue;
+      const prevSeg = tv.segIdx;
+      advanceMover(tv, dt, speedMult);
+      if (tv.segIdx !== prevSeg) {
+        tv.originLabel = `${tv.lineName} · Durak ${tv.segIdx + 1}`;
+        tv.destLabel = `${tv.lineName} · Durak ${tv.nextStop + 1}`;
       }
 
-      const curIdxA = tv.segIdx % stops.length;
-      const curIdxB = (tv.segIdx + 1) % stops.length;
-      const curA = stops[curIdxA];
-      const curB = stops[curIdxB];
-      const segDx = curB.x - curA.x;
-      const segDy = curB.y - curA.y;
-      const laneDist = tv.kind === 'train' ? 0.08 : 0.16;
-      const targetLane = computeRightLaneOffset(segDx, segDy, laneDist);
-      const laneLerp = speedMult > 0 ? 1 - Math.exp(-dt * 9.5 * speedMult) : 1;
-      tv.laneGx += (targetLane.gx - tv.laneGx) * laneLerp;
-      tv.laneGy += (targetLane.gy - tv.laneGy) * laneLerp;
-
-      const fx = curA.x + 0.5 + segDx * tv.t + tv.laneGx;
-      const fy = curA.y + 0.5 + segDy * tv.t + tv.laneGy;
-      const grid = this.game.state.grid;
-      const roadElev = getGridRoadElev(grid);
-      let liftPx = 0;
-      let inTunnel = false;
-      if (roadElev) {
-        const tx = clamp(Math.floor(fx), 0, grid.w - 1);
-        const ty = clamp(Math.floor(fy), 0, grid.h - 1);
-        const ev = roadElev[ty * grid.w + tx];
-        if (isElevatedRoadCode(ev)) liftPx = roadElevLiftPx(ev);
-        else if (ev === 2) inTunnel = true;
-      }
+      sampleRoute(geom, tv.dist, smp);
+      const fx = smp.gx;
+      const fy = smp.gy;
+      const { liftPx, inTunnel } = this.transitLiftAt(tv, smp);
       const sx = isoX(fx, fy);
       const sy = isoY(fx, fy) - liftPx;
       tv.curGx = fx;
       tv.curGy = fy;
       tv.screenX = sx;
       tv.screenY = sy;
+      tv.t = geom.total > 0 ? tv.dist / geom.total : 0;
 
-      const onScreen =
-        !pipeView &&
-        !inTunnel &&
-        sx >= visBounds.minX &&
-        sx <= visBounds.maxX &&
-        sy >= visBounds.minY &&
-        sy <= visBounds.maxY;
-      tv.visible = onScreen;
-      if (!onScreen) {
-        if (tv.sprite.visible) tv.sprite.visible = false;
+      const inView = sx >= visBounds.minX && sx <= visBounds.maxX && sy >= visBounds.minY && sy <= visBounds.maxY;
+
+      // Metro: yalnızca bilgi / yeraltı görünümünde, yerin altında
+      if (tv.kind === 'metro') {
+        tv.visible = false;
+        if ((showRoutes || pipeView) && inView) this.transitView.drawMetroTrain(geom, tv.dist, tv.color);
+        continue;
+      }
+      // Vapur: su üzerinde prosedürel tekne
+      if (tv.kind === 'ferry') {
+        tv.visible = !pipeView && inView;
+        if (tv.visible) {
+          this.transitView.drawFerry(sx, sy, smp.dx, smp.dy, tv.color);
+          if (showRoutes) this.transitView.drawVehicleMarker(sx, sy - 6, tv.color);
+        }
         continue;
       }
 
-      const dir = this.deltaToDir(segDx, segDy);
+      const onScreen = !pipeView && !inTunnel && inView;
+      tv.visible = onScreen;
+      if (!onScreen) {
+        if (tv.sprite.visible) tv.sprite.visible = false;
+        for (let k = 0; k < tv.cars.length; k++) tv.cars[k].visible = false;
+        continue;
+      }
+
+      const dir = this.deltaToDir(smp.dx, smp.dy);
       tv.dir = dir;
-      const vKind: VehicleKind = tv.kind === 'tram' ? 'tram' : 'bus';
-      const resolved =
-        tv.kind === 'train'
-          ? { key: hasLoadedTexture('veh_train') ? 'veh_train' : 'veh_tram', flipX: dir === 'sw' || dir === 'ne' }
-          : this.resolveVehicleSprite(vKind, dir, tv.lineId + i);
-
-      if (tv.texKey !== resolved.key && hasLoadedTexture(resolved.key)) {
-        tv.texKey = resolved.key;
-        tv.sprite.texture = getModernTex(resolved.key);
+      this.placeTransitSprite(tv, tv.sprite, dir, sx, sy, i);
+      // Tren vagonları: güzergâh üzerinde arkadan gelir
+      for (let k = 0; k < tv.cars.length; k++) {
+        sampleRoute(geom, tv.dist - (k + 1) * 0.92, smp);
+        const cx = isoX(smp.gx, smp.gy);
+        const cy = isoY(smp.gx, smp.gy) - this.transitLiftAt(tv, smp).liftPx;
+        this.placeTransitSprite(tv, tv.cars[k], this.deltaToDir(smp.dx, smp.dy), cx, cy, i);
       }
+      if (showRoutes) this.transitView.drawVehicleMarker(sx, sy - 10, tv.color);
+    }
+  }
 
-      if (hasLoadedTexture(tv.texKey) && tv.sprite.texture.width > 2) {
-        const desiredW = (tv.kind === 'train' ? 38 : tv.kind === 'tram' ? 34 : 30) * VEHICLE_SCALE;
-        const sc = desiredW / tv.sprite.texture.width;
-        tv.sprite.scale.set(resolved.flipX ? -sc : sc, sc);
-        tv.sprite.position.set(sx, sy + 1.6);
-        tv.sprite.zIndex = sy;
-        tv.sprite.tint = this.effectiveBuildingTint;
-        tv.sprite.visible = true;
-      } else {
-        tv.sprite.visible = false;
-      }
+  private placeTransitSprite(tv: TransitVehicleAgent, sp: Sprite, dir: VehicleDir, sx: number, sy: number, salt: number): void {
+    const vKind: VehicleKind = tv.kind === 'tram' ? 'tram' : 'bus';
+    const resolved =
+      tv.kind === 'train'
+        ? { key: hasLoadedTexture('veh_train') ? 'veh_train' : 'veh_tram', flipX: dir === 'sw' || dir === 'ne' }
+        : this.resolveVehicleSprite(vKind, dir, tv.lineId + salt);
+    const curKey = sp === tv.sprite ? tv.texKey : (sp as Sprite & { __texKey?: string }).__texKey ?? '';
+    if (curKey !== resolved.key && hasLoadedTexture(resolved.key)) {
+      sp.texture = getModernTex(resolved.key);
+      if (sp === tv.sprite) tv.texKey = resolved.key;
+      else (sp as Sprite & { __texKey?: string }).__texKey = resolved.key;
+    }
+    if (sp.texture.width > 2) {
+      const desiredW = (tv.kind === 'train' ? 34 : tv.kind === 'tram' ? 34 : 30) * VEHICLE_SCALE;
+      const sc = desiredW / sp.texture.width;
+      sp.scale.set(resolved.flipX ? -sc : sc, sc);
+      sp.position.set(sx, sy + 1.6);
+      sp.zIndex = sy;
+      sp.tint = this.effectiveBuildingTint;
+      sp.visible = true;
+    } else {
+      sp.visible = false;
     }
   }
 
@@ -8135,8 +8098,9 @@ export class ModernRenderer implements IModernRenderer {
     }
     for (let i = 0; i < this.transitVehicles.length; i++) {
       const tv = this.transitVehicles[i];
-      if (!tv.visible) continue;
-      pushHeadlights(tv.screenX, tv.screenY, tv.dir);
+      if (!tv.visible || tv.kind === 'ferry' || tv.kind === 'metro') continue;
+      // Durakta bekleyen / yavaşlayan toplu taşıma aracı: stop lambası yanar
+      pushHeadlights(tv.screenX, tv.screenY, tv.dir, tv.dwell > 0 || tv.speedKmh < 15);
     }
 
     for (let i = used; i < this.vehicleLightPool.length; i++) {
@@ -8774,6 +8738,12 @@ export class ModernRenderer implements IModernRenderer {
         const v = grid.eduCov[idx] / 255;
         if (v < 0.05) return grid.occ[idx] >= 0 ? { color: 0x475569, alpha: 0.2 } : null;
         return { color: 0x9b72f2, alpha: 0.18 + v * 0.42 };
+      }
+      case 'transit': {
+        // Toplu taşıma bilgi görünümü: harita karartılır, yollar açık gri kalır
+        if (grid.terrain[idx] === TERRAIN_WATER) return { color: 0x0b1220, alpha: 0.22 };
+        if (grid.road[idx] > 0) return { color: 0xcbd5e1, alpha: 0.3 };
+        return { color: 0x0b1220, alpha: 0.42 };
       }
       default:
         return null;
@@ -9696,6 +9666,8 @@ export class ModernRenderer implements IModernRenderer {
   private clearTransitVehicles(): void {
     for (let i = 0; i < this.transitVehicles.length; i++) {
       this.transitVehicles[i].sprite.destroy();
+      const cars = this.transitVehicles[i].cars;
+      for (let k = 0; k < cars.length; k++) cars[k].destroy();
     }
     this.transitVehicles = [];
   }

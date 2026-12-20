@@ -1,6 +1,7 @@
 // Kentora — Renderer ve Controller arasındaki tip sözleşmesi.
 import type { ModernGame } from '../sim/modernGame';
 import type { ModernOverlay, ModernRoadType, ModernZoneType } from '../sim/types';
+import type { TransitDraft } from './modernTransit';
 
 export type ModernRoadDrawMode = 'straight' | 'curve' | 'free';
 export type ModernZoneDrawMode = 'brush' | 'rect' | 'fill';
@@ -71,4 +72,8 @@ export interface IModernRenderer {
   followRandomVehicle?(): ModernFollowedVehicle | null;
   /** Halihazırda takip edilen aracın güncel durum bilgisini döndürür. */
   getFollowedVehicle?(): ModernFollowedVehicle | null;
+  /** Toplu taşıma hat aracı: yerleştirilen duraklar, güzergâh ve imleç önizlemesi (null = gizle). */
+  setTransitDraft?(draft: TransitDraft | null): void;
+  /** Grid hücresinin ekran (client) koordinatı. */
+  gridToClient?(gx: number, gy: number): { x: number; y: number };
 }
