@@ -1,11 +1,69 @@
 # Kentora
 
+**Build your own city, right in the browser.** No install, no account. English and Turkish.
+
+### ▶ [Play now](https://ae52.github.io/kentora/) · [Hemen oyna](https://ae52.github.io/kentora/)
+
+![A Kentora city by day](docs/city-day.png)
+
+| Night | Bridges and viaducts |
+|---|---|
+| ![A Kentora city at night](docs/city-night.png) | ![Viaducts with bus and tram lines](docs/viaduct.png) |
+
+Kentora is an original single-player city builder. Draw roads, zone districts, connect power, water and
+sewage, then keep the city running as it grows.
+
+- **Roads and terrain:** curves, one-way streets, roundabouts, bridges, viaducts, tunnels and terraforming.
+- **Living traffic:** cars queue, yield at roundabouts and get stuck when your road plan is bad.
+- **Real consequences:** untreated sewage reaches your water pumps, fires spread if the truck arrives late.
+- **Public transport:** bus, tram, metro, train and ferry lines, plus taxis.
+- **City management:** taxes, loans, service budgets, districts and policies.
+- **For new players:** a ten-step tutorial, goals and achievements.
+- **Your saves:** several cities side by side, autosave, export to a file.
+- **Phone and tablet:** touch controls and a small-screen layout.
+- Day and night, seasons, weather, three original maps and a map editor.
+
+Found a bug or have an idea? [Open an issue](https://github.com/AE52/kentora/issues) or
+[start a discussion](https://github.com/AE52/kentora/discussions). If you enjoy the game, a star helps others find it.
+
+## Run it yourself
+
+Requires Node.js 20 or newer.
+
+```bash
+npm install
+npm run dev      # dev server (http://localhost:5173)
+npm run build    # production build (dist/)
+npm test         # unit tests
+```
+
+Built with TypeScript, [PixiJS](https://pixijs.com/) v8, [Preact](https://preactjs.com/),
+[Vite](https://vite.dev/) and [Vitest](https://vitest.dev/). All sound is generated with WebAudio.
+
+### Language
+
+The game is fully playable in **English** and **Turkish**. It starts in Turkish for Turkish-language browsers
+and in English everywhere else; switch any time with the **TR / EN** toggle on the start screen or in the
+in-game settings (the speaker button in the top bar). The choice is remembered in your browser.
+
+### Controls
+
+- **Left click:** use the selected tool · **Right / middle drag** or **WASD:** pan the map
+- **Mouse wheel:** zoom in / out · **Esc:** drop the current tool
+- **Space:** pause / resume
+
+An online mode is coming soon.
+
+---
+
+## Türkçe
+
 **Kendi şehrini kur.** Kentora, tarayıcıda oynanan tek kişilik bir şehir kurma oyunudur. Boş bir araziye yol
 çizer, mahalleleri imara açar, elektrik, su ve kanalizasyon şebekesini kurar; okullardan hastanelere, otobüs
 hatlarından metroya kadar şehrinin her katmanını sen planlarsın. Kurulum gerektirmez, kayıtlar tarayıcında
 saklanır.
 
-## Özellikler
+### Özellikler
 
 - **Yol ağı:** düz ve eğri yollar, tek yönlü caddeler, bulvarlar ve otoyollar; engebeli arazide **köprü**,
   **viyadük** ve **tünel**.
@@ -27,7 +85,7 @@ saklanır.
 
 **Çevrimiçi mod yakında.**
 
-## Çalıştırma
+### Çalıştırma
 
 Gereksinim: Node.js 20 veya üstü.
 
@@ -38,44 +96,14 @@ npm run build    # üretim derlemesi (dist/)
 npm test         # birim testleri
 ```
 
-## Kontroller
+### Kontroller
 
 - **Sol tık:** seçili aracı uygula · **Sağ / orta tuş sürükle** veya **WASD:** haritada gezin
 - **Tekerlek:** yakınlaştır / uzaklaştır · **Esc:** aracı bırak
 - **Boşluk:** duraklat / devam et
 
-## Teknoloji
+### Teknoloji
 
 TypeScript, [PixiJS](https://pixijs.com/) v8 (izometrik çizim), [Preact](https://preactjs.com/) (arayüz),
 [Vite](https://vite.dev/) (derleme) ve [Vitest](https://vitest.dev/) (testler). Tüm sesler WebAudio ile
 prosedürel olarak üretilir.
-
----
-
-## English
-
-**Kentora** is a single-player city-building game that runs in the browser. Lay out roads (with bridges and
-tunnels), zone residential, commercial, industrial and office districts, build power, water and sewage
-networks, provide services, run bus/tram/metro/train lines, watch lane-level traffic, balance your budget,
-set district policies and enjoy day-night cycles and seasons. Saves are kept in your browser's local storage.
-
-```bash
-npm install
-npm run dev      # dev server (http://localhost:5173)
-npm run build    # production build (dist/)
-npm test         # unit tests
-```
-
-### Language
-
-The game is fully playable in **English** and **Turkish**. It starts in Turkish for Turkish-language browsers
-and in English everywhere else; switch any time with the **TR / EN** toggle on the start screen or in the
-in-game settings (the speaker button in the top bar). The choice is remembered in your browser.
-
-### Controls
-
-- **Left click:** use the selected tool · **Right / middle drag** or **WASD:** pan the map
-- **Mouse wheel:** zoom in / out · **Esc:** drop the current tool
-- **Space:** pause / resume
-
-An online mode is coming soon.
