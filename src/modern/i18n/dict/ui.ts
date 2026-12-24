@@ -178,6 +178,10 @@ export const UI_STRINGS = defineStrings({
     'İpucu: Haritada orta/sağ tuş veya WASD ile gezin, tekerlekle yakınlaşın.',
     'Tip: Pan the map with the middle/right mouse button or WASD, zoom with the wheel.',
   ],
+  'ui.setup.hintTouch': [
+    'İpucu: Haritayı parmağınla kaydır, iki parmakla yakınlaştır.',
+    'Tip: Drag the map with one finger, pinch with two to zoom.',
+  ],
   'ui.setup.saveNote': ['Kayıtlar bu tarayıcıda saklanır.', 'Saves are stored in this browser.'],
   'ui.setup.launching': ['Şehir Hazırlanıyor…', 'Preparing City…'],
   'ui.setup.launch': ['🏙 Şehri Kur', '🏙 Found City'],

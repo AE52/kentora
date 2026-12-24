@@ -48,6 +48,18 @@ export const SIM_STRINGS = defineStrings({
 
   // ── Eylem gerekçeleri (ModernActionResult.reason / reasonMsg) ──
   'sim.err.undoEmpty': ['Geri alınacak işlem bulunmuyor.', 'Nothing to undo.'],
+  'sim.err.undoIncident': [
+    '{name} yapısında olay sürüyor; ekipler işini bitirmeden geri alınamaz.',
+    "There's an emergency at the {name}. You can undo it once the crews are done.",
+  ],
+  'sim.err.undoDamaged': [
+    '{name} yangında hasar gördü; onarım bitmeden geri alınamaz.',
+    'The {name} was damaged by fire. You can undo it once repairs are finished.',
+  ],
+  'sim.err.undoTransit': [
+    '{name} bir hattın durağı ({line}). Geri almak için önce hattı kaldırın.',
+    'The {name} is a stop on {line}. Remove that line first, then undo.',
+  ],
   'sim.err.redoEmpty': ['Yinelenecek işlem bulunmuyor.', 'Nothing to redo.'],
   'sim.err.redoBuilding': [
     'Bu arada oraya bina yapıldı; işlem yinelenemiyor.',

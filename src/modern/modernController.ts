@@ -25,7 +25,7 @@ import {
   TERRAFORM_COST_BY_MODE,
   ZONE_CATALOG,
 } from './sim/catalog';
-import { ModernGame, saveCustomMap } from './sim/modernGame';
+import { loadCustomMaps, ModernGame, saveCustomMap } from './sim/modernGame';
 import { CitySaves } from './saves/citySaves';
 import { saveManager } from './saves/saveManager';
 import { toSaveError, type SaveError, type SaveMeta } from './saves/saveTypes';
@@ -664,8 +664,10 @@ export class ModernController {
     const exported = this.game.exportCustomMap(cleanName, this.editorMapId ?? undefined);
     const saved = saveCustomMap(exported);
     this.editorMapId = saved.id;
-    modernSound.play('milestone');
-    this.toast(t('ctrl.editor.saved', { name: saved.name }), 'ok');
+    // Tarayıcı deposu dolu ya da kapalıysa harita yazılmamıştır: "kaydedildi" denmez
+    const stored = loadCustomMaps().some((m) => m.id === saved.id && m.createdAt === saved.createdAt);
+    modernSound.play(stored ? 'milestone' : 'error');
+    this.toast(t(stored ? 'ctrl.editor.saved' : 'ctrl.editor.saveFailed', { name: saved.name }), stored ? 'ok' : 'err');
     this.emit();
     return saved;
   }
@@ -2294,6 +2296,7 @@ export class ModernController {
     aimEnd: (p) => this.touchTap(p),
     longPress: () => this.touchLongPress(),
     panBy: (dx, dy) => this.renderer?.touchCamera.panBy(dx, dy),
+    pinchStart: () => this.renderer?.touchCamera.beginPinch(),
     pinch: (from, to, scale) => this.renderer?.touchCamera.pinchBy(from.x, from.y, to.x, to.y, scale),
     fling: (vx, vy) => this.renderer?.touchCamera.fling(vx, vy),
   });

@@ -27,6 +27,8 @@ export interface TouchHost {
   /** Hareketsiz uzun basış; işlendiyse true (parmak kalkınca dokunma sayılmaz). */
   longPress(p: TouchPoint): boolean;
   panBy(dx: number, dy: number): void;
+  /** İki parmaklı hareket başladı. */
+  pinchStart?(): void;
   /** Önceki orta noktadaki dünya konumu yeni orta noktanın altında kalacak biçimde ölçekle. */
   pinch(from: TouchPoint, to: TouchPoint, scale: number): void;
   fling(vx: number, vy: number): void;
@@ -97,6 +99,7 @@ export class TouchInput {
     }
     if (this.state === 'draw') this.host.drawCancel();
     this.state = this.fingers.size === 2 ? 'pinch' : this.state === 'pinch' ? 'pinch' : 'done';
+    if (this.fingers.size === 2) this.host.pinchStart?.();
   }
 
   move(id: number, x: number, y: number, nowMs: number): void {

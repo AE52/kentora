@@ -4,7 +4,7 @@
 
 import { BUILDING_CATALOG } from '../sim/catalog';
 import { catText } from './catalogText';
-import { hasKey, ref, t, tm, translate, type TMsg } from './i18n';
+import { hasKey, ref, t, tm, translate, type TMsg, type TRef } from './i18n';
 import { SIM_STRINGS } from './dict/sim';
 
 type TransitKind = 'bus' | 'tram' | 'metro' | 'train' | 'ferry';
@@ -49,10 +49,16 @@ export function transitKindLineName(kind: TransitKind): string {
  * oyuncunun verdiği özel adlar olduğu gibi kalır.
  */
 export function transitLineName(line: { name: string; kind?: TransitKind }): string {
+  const name = transitLineRef(line);
+  return typeof name === 'string' ? name : t(name.$k, name.$p);
+}
+
+/** Hattın adı, mesaj parametresi olarak (gösterildiği anda etkin dile çevrilir). */
+export function transitLineRef(line: { name: string; kind?: TransitKind }): string | TRef {
   const m = DEFAULT_LINE_NAME.exec(line.name.trim());
   if (!m) return line.name;
   const kind = KIND_LABELS_TR[m[1]] ?? line.kind ?? 'bus';
-  return t('sim.transit.defaultLineName', { kind: ref(`sim.transit.kindLine.${kind}`), n: m[2] });
+  return ref('sim.transit.defaultLineName', { kind: ref(`sim.transit.kindLine.${kind}`), n: m[2] });
 }
 
 /** Afet adı (tür kimliğinden). */

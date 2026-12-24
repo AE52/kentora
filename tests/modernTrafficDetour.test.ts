@@ -44,7 +44,7 @@ describe('Tıkalı kavşakta dolaşım ve dönel kavşakta otobüs', () => {
     expect(planTrafficDetour(g, {}, path, 2, 0, 7)).toBeNull();
   });
 
-  it('otobüs adanın çevresinden dolaşır, tramvay düz geçer; yol boyunca sıçrama olmaz', () => {
+  it('otobüs ve tramvay adanın çevresinden dolaşır; yol boyunca sıçrama olmaz', () => {
     const g = meshGrid();
     const state = { grid: g, intersections: { '24,24': { mode: 'roundabout' } } } as unknown as ModernCityState;
     const rings = roundaboutCells(state);
@@ -52,8 +52,8 @@ describe('Tıkalı kavşakta dolaşım ve dönel kavşakta otobüs', () => {
     const pts = line(20, 28, 24);
     const mk = (kind: 'bus' | 'tram') =>
       ({ id: 1, kind, name: '', stops: [pts[0], pts[pts.length - 1]], path: pts, stopPathIdx: [0, pts.length - 1], active: true }) as unknown as ModernTransitLine;
-    const nearest = (ringSet?: ReadonlySet<number>) => {
-      const geom = buildRouteGeom(mk('bus'), g, 0.155, ringSet)!;
+    const nearest = (kind: 'bus' | 'tram', ringSet?: ReadonlySet<number>) => {
+      const geom = buildRouteGeom(mk(kind), g, 0.155, ringSet)!;
       const s: RouteSample = { gx: 0, gy: 0, dx: 0, dy: 0, lo: 0, hi: 0, t: 0, lift: 0 };
       let min = Infinity;
       let jump = 0;
@@ -68,9 +68,11 @@ describe('Tıkalı kavşakta dolaşım ve dönel kavşakta otobüs', () => {
       }
       return { min, jump };
     };
-    const ring = nearest(rings);
-    expect(ring.min).toBeGreaterThan(ROUNDABOUT_ISLAND);
-    expect(ring.jump).toBeLessThan(0.06);
-    expect(nearest().min).toBeLessThan(ROUNDABOUT_ISLAND);
+    for (const kind of ['bus', 'tram'] as const) {
+      const ring = nearest(kind, rings);
+      expect(ring.min).toBeGreaterThan(ROUNDABOUT_ISLAND);
+      expect(ring.jump).toBeLessThan(0.06);
+      expect(nearest(kind).min).toBeLessThan(ROUNDABOUT_ISLAND);
+    }
   });
 });

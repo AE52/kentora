@@ -61,6 +61,9 @@
   .modern-root .mod-toggle, .mod-setup-screen .mod-toggle { min-height: 40px; font-size: 13px; }
   .modern-root .mod-toggle input, .mod-setup-screen .mod-toggle input { width: 20px; height: 20px; }
 
+  /* Kayan panelde arka plan bulanıklığı bazı telefonlarda eski kareleri ekranda bırakıyor */
+  .mod-setup-panel { backdrop-filter: none; background: var(--mod-bg-solid); }
+
   /* --- Üst şerit: göstergeler + temel düğmeler; kalanı "⋯" ile açılır --- */
   .mod-topbar {
     height: auto;
@@ -265,6 +268,7 @@
   .mod-editor-tools { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; max-width: 100%; }
   .mod-editor-tools > * { flex-shrink: 0; }
   .mod-editor-actions { flex-wrap: nowrap; }
+  .mod-editor-left .mod-icon-btn { height: 40px; justify-content: center; }
   .mod-editor-bar input.mod-editor-name { height: 40px; width: 150px; }
   button.mod-editor-act-btn { height: 40px; }
   .mod-editor-touch { position: fixed; left: 0; right: 0; bottom: calc(10px + var(--sa-b)); display: flex; justify-content: center; }
@@ -321,6 +325,8 @@
   }
   .mod-drawer, .mod-drawer.mod-drawer-wide { right: auto; }
   .mod-inspector { left: auto; border-radius: 14px 0 0 0; border-width: 1px 0 0 1px; padding-left: 0; padding-right: var(--sa-r); }
+  /* Düzenleyici şeridi iki satır: ad + kaydet/oyna, altında araçlar */
+  .mod-editor-tools { order: 1; flex: 1 1 100%; }
   /* Olay bildirimleri kısa ekranda tek satıra sığsın, harita görünsün */
   .mod-top-banner-stack { flex-flow: row wrap; justify-content: center; }
   .mod-em-stack { flex-shrink: 0; }

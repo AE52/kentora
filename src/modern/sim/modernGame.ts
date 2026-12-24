@@ -74,7 +74,7 @@ import {
   type EmergencyHost,
   type IncidentKind,
 } from './emergencies';
-import { closeTaxiMonth, hydrateTaxi, stepTaxi } from './taxi';
+import { closeTaxiMonth, hydrateTaxi, recomputeTaxi, stepTaxi } from './taxi';
 import { dirtyWaterPenalty, sickShare, stepWaterQuality, WATER_DIRTY } from './waterQuality';
 import {
   computeTransitRoute,
@@ -107,9 +107,12 @@ import {
   applyRedo,
   captureRedo,
   checkRedo,
+  detachBuildings,
+  isSpentUndo,
   type ModernRedoEntry,
   type ModernUndoCellDiff,
   type ModernUndoEntry,
+  undoBlocker,
 } from './undoRedo';
 import { readGoals, stepGoals, type ModernGoal } from './goals';
 import { readTutorial } from '../tutorial/tutorial';
@@ -758,7 +761,7 @@ export class ModernGame {
   }
 
   canUndo(): boolean {
-    return this.undoStack.length > 0;
+    return this.undoStack.some((e) => !isSpentUndo(this.state, e));
   }
 
   getUndoDepth(): number {
@@ -785,17 +788,20 @@ export class ModernGame {
     this.redoStack.pop();
     this.undoStack.push(applyRedo(this.state, redo, (id) => this.removeBuildingById(id)));
     this.strokeUndoCells.clear();
-    this.refreshAfterHistoryStep();
+    this.refreshAfterHistoryStep(redo.undo.kind === 'building');
+    if (redo.taxi) recomputeTaxi(this.state);
     return { ok: true, cost: redo.spend, count: redo.after.length };
   }
 
-  private refreshAfterHistoryStep(): void {
+  private refreshAfterHistoryStep(services = false): void {
     clearStaleIncidentAlerts(this.state);
     this.rebuildZonedCellCache();
     recomputeAllNetworks(this.state);
     // Alanlar (eğitim oranı vb.) nüfusu okur: önce nüfus güncellenmeli ki sonuç yalnız şehrin hâline bağlı olsun
     this.recomputeAggregateStats();
     recomputeCityFields(this.state);
+    // Çöp tesisi ya da kamyon garajı kurulup kaldırılmış olabilir
+    if (services) this.refreshGarbageAlerts();
     this.state.rngState = this.rng.state;
   }
 
@@ -809,13 +815,27 @@ export class ModernGame {
   }
 
   undoLastAction(): ModernActionResult {
-    const entry = this.undoStack.pop();
+    // Yıkılmış ya da yanmış yapının kaydı atlanır (parası iade edilmez); sıradaki işlem geri alınır
+    while (this.undoStack.length > 0 && isSpentUndo(this.state, this.undoStack[this.undoStack.length - 1])) {
+      this.undoStack.pop();
+    }
+    const entry = this.undoStack[this.undoStack.length - 1];
     if (!entry) {
       return fail('sim.err.undoEmpty');
     }
+    const blocker = undoBlocker(this.state, entry);
+    if (blocker) return fail(blocker.key, blocker.params);
+    this.undoStack.pop();
 
     const finishRedo = captureRedo(this.state, entry);
     const { grid } = this.state;
+    // Önce kurulan yapılar kalkar: tabanlarındaki zemin aşağıda eski hâline döner
+    if (entry.createdBuildingIds && entry.createdBuildingIds.length > 0) {
+      for (let i = 0; i < entry.createdBuildingIds.length; i++) {
+        this.removeBuildingById(entry.createdBuildingIds[i]);
+      }
+    }
+
     for (let i = 0; i < entry.cells.length; i++) {
       const c = entry.cells[i];
       if (c.road !== undefined) grid.road[c.idx] = c.road;
@@ -837,12 +857,6 @@ export class ModernGame {
       if (cIdx >= 0) this.state.curves.splice(cIdx, 1);
     }
 
-    if (entry.createdBuildingIds && entry.createdBuildingIds.length > 0) {
-      for (let i = 0; i < entry.createdBuildingIds.length; i++) {
-        this.removeBuildingById(entry.createdBuildingIds[i]);
-      }
-    }
-
     if (entry.removedBuildings && entry.removedBuildings.length > 0) {
       for (let i = 0; i < entry.removedBuildings.length; i++) {
         const b = entry.removedBuildings[i];
@@ -862,7 +876,8 @@ export class ModernGame {
               grid.occ[(b.y + dy) * grid.w + (b.x + dx)] = b.id;
             }
           }
-          this.state.buildings.push(b);
+          const at = entry.removedAt?.[i] ?? this.state.buildings.length;
+          this.state.buildings.splice(Math.min(at, this.state.buildings.length), 0, b);
         }
       }
     }
@@ -890,8 +905,14 @@ export class ModernGame {
       }
     }
 
-    this.redoStack.push(finishRedo());
-    this.refreshAfterHistoryStep();
+    const redo = finishRedo();
+    this.redoStack.push(redo);
+    this.refreshAfterHistoryStep(entry.kind === 'building');
+    // Kaldırılan taksi durağı günlük hesaba girmişse yolcu ve gelir hemen güncellenir
+    if (redo.created.some(({ building }) => this.state.taxi?.depots.some((d) => d.id === building.id))) {
+      redo.taxi = true;
+      recomputeTaxi(this.state);
+    }
     return { ok: true, cost: -entry.cost, count: entry.cells.length };
   }
 
@@ -1616,9 +1637,16 @@ export class ModernGame {
     const check = this.canPlaceBuilding(defId, x, y);
     if (!check.ok) return check;
 
-    this.redoStack.length = 0;
     const def = BUILDING_CATALOG[defId];
     this.spend(check.cost);
+    const undoCells: ModernUndoCellDiff[] = [];
+    for (let dy = 0; dy < def.h; dy++) {
+      for (let dx = 0; dx < def.w; dx++) {
+        const { terrain, height, zone, powerLine } = this.state.grid;
+        const idx = (y + dy) * this.state.grid.w + (x + dx);
+        undoCells.push({ idx, terrain: terrain[idx], height: height[idx], zone: zone[idx], powerLine: powerLine[idx] });
+      }
+    }
 
     // Yapı tabanını tek yüksekliğe düzle (eğimli arazide kazı/dolgu)
     const level = planFootprintLevel(this.state.grid, x, y, def.w, def.h);
@@ -1666,9 +1694,8 @@ export class ModernGame {
         }
       }
     }
-    for (const pid of replacedPylons) {
-      this.removeBuildingById(pid);
-    }
+    const pylons = detachBuildings(this.state, replacedPylons, (pid) => this.removeBuildingById(pid));
+    this.pushUndoEntry({ kind: 'building', cost: check.cost, cells: undoCells, createdBuildingIds: [id], ...pylons });
 
     for (let dy = 0; dy < def.h; dy++) {
       for (let dx = 0; dx < def.w; dx++) {

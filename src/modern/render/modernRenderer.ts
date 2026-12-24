@@ -124,10 +124,21 @@ import {
 } from './vehicleTraffic';
 import { ROUNDABOUT_ZONE } from './roundaboutTraffic';
 import { drawRoundaboutMarkings } from './roundaboutMarkings';
-import { planTrafficDetour } from './trafficDetour';
+import { planTrafficDetour, trafficStepOpen } from './trafficDetour';
+import { transitCanUseRoad } from '../sim/transitRoutes';
 import { planTaxiDetour } from './taxiDetour';
 import { deckField, groundArmLift, plannedDeckZ, wireUnderDeck } from './deckProfile';
+import { isolatedParapetHalf, parapetSpan } from './parapetEnds';
 import { roundaboutCells } from './transitRoundabout';
+import {
+  TransitTraffic,
+  createTransitMover,
+  transitFitsTraffic,
+  transitRoadRoute,
+  transitTurnCells,
+  type TransitRoadMover,
+  type TransitRoadRoute,
+} from './transitTraffic';
 
 // --- 2:1 İzometrik Sabitler & Chunk Düzeni ---
 const TW = 64;
@@ -395,6 +406,8 @@ interface TransitVehicleAgent {
   segIdx: number;
   /** Güzergâh geometrisi (yol/ray/su üzerinden), mesafe, durak bekleme süresi. */
   geom: TransitRouteGeom | null;
+  /** Otobüs/tramvay: genel trafikteki konumu (diğer türlerde null). */
+  road: TransitRoadMover | null;
   dist: number;
   dwell: number;
   nextStop: number;
@@ -2108,6 +2121,8 @@ export class ModernRenderer implements IModernRenderer {
   private signalCacheTimer = 0;
   private laneDistTable: Float32Array | null = null;
   private transitVehicles: TransitVehicleAgent[] = [];
+  private transitTurns: ReadonlySet<number> = new Set();
+  private transitFitSig = '';
   private nextVehicleId = 1;
   private pedestrians: PedestrianAgent[] = [];
   private pedestrianPool: Sprite[] = [];
@@ -2546,7 +2561,7 @@ export class ModernRenderer implements IModernRenderer {
     this.syncAtmosphereState();
   }
 
-  get touchCamera(): Pick<ModernCamera, 'panBy' | 'pinchBy' | 'fling'> {
+  get touchCamera(): Pick<ModernCamera, 'panBy' | 'beginPinch' | 'pinchBy' | 'fling'> {
     return this.camera;
   }
 
@@ -2622,6 +2637,7 @@ export class ModernRenderer implements IModernRenderer {
     }
     for (let i = 0; i < this.transitVehicles.length; i++) {
       const tv = this.transitVehicles[i];
+      if (tv.road && !tv.road.placed) continue;
       const item = { id: tv.id, screenX: tv.screenX, screenY: tv.screenY, snap: this.toFollowedTransitVehicle(tv) };
       allCandidates.push(item);
       if (tv.visible) visibleCandidates.push(item);
@@ -5487,26 +5503,24 @@ export class ModernRenderer implements IModernRenderer {
           if (lTurn) continue;
 
           if (!we && !ea && (n || s)) {
-            const lN = n ? viaductEdgeLift(x, y - 1) : selfLift;
-            const lS = s ? viaductEdgeLift(x, y + 1) : selfLift;
+            const sp = parapetSpan(n ? viaductEdgeLift(x, y - 1) : null, s ? viaductEdgeLift(x, y + 1) : null, selfLift);
             // Batı kenarı (arka-sol)
             drawParapetWall(
-              isoX(x + 0.5 - r, y),
-              isoY(x + 0.5 - r, y) - lN,
-              isoX(x + 0.5 - r, y + 1),
-              isoY(x + 0.5 - r, y + 1) - lS,
+              isoX(x + 0.5 - r, y + sp.t0),
+              isoY(x + 0.5 - r, y + sp.t0) - sp.lift0,
+              isoX(x + 0.5 - r, y + sp.t1),
+              isoY(x + 0.5 - r, y + sp.t1) - sp.lift1,
               3.8,
               true,
             );
           } else if (!n && !s && (we || ea)) {
-            const lW = we ? viaductEdgeLift(x - 1, y) : selfLift;
-            const lE = ea ? viaductEdgeLift(x + 1, y) : selfLift;
+            const sp = parapetSpan(we ? viaductEdgeLift(x - 1, y) : null, ea ? viaductEdgeLift(x + 1, y) : null, selfLift);
             // Kuzey kenarı (arka-sağ)
             drawParapetWall(
-              isoX(x, y + 0.5 - r),
-              isoY(x, y + 0.5 - r) - lW,
-              isoX(x + 1, y + 0.5 - r),
-              isoY(x + 1, y + 0.5 - r) - lE,
+              isoX(x + sp.t0, y + 0.5 - r),
+              isoY(x + sp.t0, y + 0.5 - r) - sp.lift0,
+              isoX(x + sp.t1, y + 0.5 - r),
+              isoY(x + sp.t1, y + 0.5 - r) - sp.lift1,
               3.8,
               true,
             );
@@ -5599,67 +5613,66 @@ export class ModernRenderer implements IModernRenderer {
             drawCurvedParapet(lTurn.p0x, lTurn.p0y, x + 0.5, y + 0.5, lTurn.p2x, lTurn.p2y, w0, r, w1, l0, selfLift, l1, 1);
             drawCurvedParapet(lTurn.p0x, lTurn.p0y, x + 0.5, y + 0.5, lTurn.p2x, lTurn.p2y, w0, r, w1, l0, selfLift, l1, -1);
           } else if (!we && !ea && (n || s)) {
-            const lN = n ? viaductEdgeLift(x, y - 1) : selfLift;
-            const lS = s ? viaductEdgeLift(x, y + 1) : selfLift;
+            const sp = parapetSpan(n ? viaductEdgeLift(x, y - 1) : null, s ? viaductEdgeLift(x, y + 1) : null, selfLift);
             // Doğu kenarı (ön-sağ)
             drawParapetWall(
-              isoX(x + 0.5 + r, y),
-              isoY(x + 0.5 + r, y) - lN,
-              isoX(x + 0.5 + r, y + 1),
-              isoY(x + 0.5 + r, y + 1) - lS,
+              isoX(x + 0.5 + r, y + sp.t0),
+              isoY(x + 0.5 + r, y + sp.t0) - sp.lift0,
+              isoX(x + 0.5 + r, y + sp.t1),
+              isoY(x + 0.5 + r, y + sp.t1) - sp.lift1,
               4.0,
               false,
             );
           } else if (!n && !s && (we || ea)) {
-            const lW = we ? viaductEdgeLift(x - 1, y) : selfLift;
-            const lE = ea ? viaductEdgeLift(x + 1, y) : selfLift;
+            const sp = parapetSpan(we ? viaductEdgeLift(x - 1, y) : null, ea ? viaductEdgeLift(x + 1, y) : null, selfLift);
             // Güney kenarı (ön-sol)
             drawParapetWall(
-              isoX(x, y + 0.5 + r),
-              isoY(x, y + 0.5 + r) - lW,
-              isoX(x + 1, y + 0.5 + r),
-              isoY(x + 1, y + 0.5 + r) - lE,
+              isoX(x + sp.t0, y + 0.5 + r),
+              isoY(x + sp.t0, y + 0.5 + r) - sp.lift0,
+              isoX(x + sp.t1, y + 0.5 + r),
+              isoY(x + sp.t1, y + 0.5 + r) - sp.lift1,
               4.0,
               false,
             );
           } else {
             // İzole veya T-kavşak açık kenarlarına kısa beton korkuluk
+            const e = n || s || we || ea ? r : isolatedParapetHalf(r);
             if (!n) {
               drawParapetWall(
-                isoX(x + 0.5 - r, y + 0.5 - r),
-                isoY(x + 0.5 - r, y + 0.5 - r) - selfLift,
-                isoX(x + 0.5 + r, y + 0.5 - r),
-                isoY(x + 0.5 + r, y + 0.5 - r) - selfLift,
+                isoX(x + 0.5 - e, y + 0.5 - e),
+                isoY(x + 0.5 - e, y + 0.5 - e) - selfLift,
+                isoX(x + 0.5 + e, y + 0.5 - e),
+                isoY(x + 0.5 + e, y + 0.5 - e) - selfLift,
                 3.6,
                 true,
               );
             }
             if (!we) {
               drawParapetWall(
-                isoX(x + 0.5 - r, y + 0.5 - r),
-                isoY(x + 0.5 - r, y + 0.5 - r) - selfLift,
-                isoX(x + 0.5 - r, y + 0.5 + r),
-                isoY(x + 0.5 - r, y + 0.5 + r) - selfLift,
+                isoX(x + 0.5 - e, y + 0.5 - e),
+                isoY(x + 0.5 - e, y + 0.5 - e) - selfLift,
+                isoX(x + 0.5 - e, y + 0.5 + e),
+                isoY(x + 0.5 - e, y + 0.5 + e) - selfLift,
                 3.6,
                 true,
               );
             }
             if (!s) {
               drawParapetWall(
-                isoX(x + 0.5 - r, y + 0.5 + r),
-                isoY(x + 0.5 - r, y + 0.5 + r) - selfLift,
-                isoX(x + 0.5 + r, y + 0.5 + r),
-                isoY(x + 0.5 + r, y + 0.5 + r) - selfLift,
+                isoX(x + 0.5 - e, y + 0.5 + e),
+                isoY(x + 0.5 - e, y + 0.5 + e) - selfLift,
+                isoX(x + 0.5 + e, y + 0.5 + e),
+                isoY(x + 0.5 + e, y + 0.5 + e) - selfLift,
                 3.8,
                 false,
               );
             }
             if (!ea) {
               drawParapetWall(
-                isoX(x + 0.5 + r, y + 0.5 - r),
-                isoY(x + 0.5 + r, y + 0.5 - r) - selfLift,
-                isoX(x + 0.5 + r, y + 0.5 + r),
-                isoY(x + 0.5 + r, y + 0.5 + r) - selfLift,
+                isoX(x + 0.5 + e, y + 0.5 - e),
+                isoY(x + 0.5 + e, y + 0.5 - e) - selfLift,
+                isoX(x + 0.5 + e, y + 0.5 + e),
+                isoY(x + 0.5 + e, y + 0.5 + e) - selfLift,
                 3.8,
                 false,
               );
@@ -5682,15 +5695,13 @@ export class ModernRenderer implements IModernRenderer {
           const we = linkCodeAt(x, y, -1, 0) > 0;
           const ea = linkCodeAt(x, y, 1, 0) > 0;
           if ((n || s) && !we && !ea) {
-            const l0 = n ? viaductEdgeLift(x, y - 1) : selfLift;
-            const l1 = s ? viaductEdgeLift(x, y + 1) : selfLift;
-            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 1, -1, r, l0, l1, false);
-            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 1, 1, r, l0, l1, true);
+            const sp = parapetSpan(n ? viaductEdgeLift(x, y - 1) : null, s ? viaductEdgeLift(x, y + 1) : null, selfLift);
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 1, -1, r, sp, false);
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 1, 1, r, sp, true);
           } else if ((we || ea) && !n && !s) {
-            const l0 = we ? viaductEdgeLift(x - 1, y) : selfLift;
-            const l1 = ea ? viaductEdgeLift(x + 1, y) : selfLift;
-            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 0, -1, r, l0, l1, false);
-            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 0, 1, r, l0, l1, true);
+            const sp = parapetSpan(we ? viaductEdgeLift(x - 1, y) : null, ea ? viaductEdgeLift(x + 1, y) : null, selfLift);
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 0, -1, r, sp, false);
+            drawBridgeTrussEdge(ctx, isoX, isoY, x, y, 0, 1, r, sp, true);
           }
         }
       }
@@ -6367,8 +6378,22 @@ export class ModernRenderer implements IModernRenderer {
       this.lastTransitSig = 'built';
     }
     this.transitLayer.clear();
-    const linesChanged = this.transitView.rebuild(this.game.state, { showRoutes, underground });
-    if (!linesChanged && this.transitVehicles.length > 0) return;
+    const roadRoutes = this.syncTransitRoads();
+    const linesChanged = this.transitView.rebuild(this.game.state, { showRoutes, underground }, this.trafficWorld);
+    // Kavşak düzeni değişince bir hat genel trafiğe girebilir ya da giremez hale gelebilir
+    const fitSig = [...roadRoutes.keys()].join(',');
+    const fitChanged = fitSig !== this.transitFitSig;
+    this.transitFitSig = fitSig;
+    if (!linesChanged && !fitChanged && this.transitVehicles.length > 0) return;
+    // Hattı değişmeyen araçlar yerinde kalır
+    const oldMovers = new Map<number, TransitRoadMover[]>();
+    for (const tv of this.transitVehicles) {
+      if (!tv.road) continue;
+      const list = oldMovers.get(tv.lineId);
+      if (list) list.push(tv.road);
+      else oldMovers.set(tv.lineId, [tv.road]);
+    }
+    const movers: TransitRoadMover[] = [];
     this.clearTransitVehicles();
 
     const ext = this.game.state as unknown as RuntimeStateExt;
@@ -6385,6 +6410,7 @@ export class ModernRenderer implements IModernRenderer {
       const vehCount = clamp(line.vehicleCount || 1, 1, 16);
       const lineName = line.name?.trim() || '';
       const color = parseLineColor(line.color, line.kind);
+      const route = roadRoutes.get(line.id);
       const needsSprite = line.kind === 'bus' || line.kind === 'tram' || line.kind === 'train';
       for (let vi = 0; vi < vehCount; vi++) {
         const sp = new Sprite(Texture.EMPTY);
@@ -6401,7 +6427,10 @@ export class ModernRenderer implements IModernRenderer {
             cars.push(cs);
           }
         }
-        const id = this.nextVehicleId++;
+        const kept = route ? oldMovers.get(line.id)?.shift() : undefined;
+        // Çok şeritli yolda alt şerit id'nin tekliğinden gelir: hat araçları hep dış (durak) şeridinde
+        if (!kept && route && !(this.nextVehicleId & 1)) this.nextVehicleId++;
+        const id = kept ? kept.id : this.nextVehicleId++;
         const vKind: VehicleKind = line.kind === 'bus' ? 'bus' : 'tram';
         const meta = buildVehicleMeta(id, vKind, transitAgentLineLabel(lineName, line.id, line.kind));
         const agent: TransitVehicleAgent = {
@@ -6412,6 +6441,7 @@ export class ModernRenderer implements IModernRenderer {
           stops: line.stops,
           segIdx: 0,
           geom,
+          road: null,
           dist: 0,
           dwell: 0,
           nextStop: 1,
@@ -6436,11 +6466,50 @@ export class ModernRenderer implements IModernRenderer {
           laneGy: 0,
         };
         initMover(agent, vi / vehCount);
+        if (route && (line.kind === 'bus' || line.kind === 'tram')) {
+          if (kept) TransitTraffic.rebind(kept, route);
+          agent.road =
+            kept ??
+            createTransitMover({
+              id,
+              lineId: line.id,
+              kind: line.kind,
+              cruise: spec.tps,
+              dwellTime: spec.dwell,
+              route,
+              home: vi / vehCount,
+            });
+          movers.push(agent.road);
+          agent.segIdx = agent.road.lastStop;
+          agent.nextStop = agent.road.nextStop;
+        }
         agent.originLabel = transitStopLabel(agent, agent.segIdx);
         agent.destLabel = transitStopLabel(agent, agent.nextStop);
         this.transitVehicles.push(agent);
       }
     }
+    this.transitTraffic.setMovers(movers);
+  }
+
+  /** Otobüs/tramvay güzergâhlarını okur ve yol ortasındaki dönüş karolarını trafik kurallarına bildirir. */
+  private syncTransitRoads(): Map<number, TransitRoadRoute> {
+    const routes = new Map<number, TransitRoadRoute>();
+    const { grid, transitLines } = this.game.state;
+    for (const line of transitLines ?? []) {
+      const route = line.broken ? null : transitRoadRoute(line);
+      if (route) routes.set(line.id, route);
+    }
+    this.rebuildRoadCellCache();
+    this.trafficWorld.width = grid.w;
+    this.transitTurns = transitTurnCells(routes.values(), grid.w);
+    this.junctionMaskHash = -1;
+    this.refreshJunctionMask();
+    // Duracak yeri olmayan döngü (yan yana çizilmiş çift yol) trafiğe giremez, kendi güzergâhında gider
+    for (const line of transitLines ?? []) {
+      const route = routes.get(line.id);
+      if (route && !transitFitsTraffic(this.trafficWorld, route, line.kind === 'tram' ? 'tram' : 'bus')) routes.delete(line.id);
+    }
+    return routes;
   }
 
   /** Hat çizimi sırasında güzergâh taslağını gösterir (null = gizle). */
@@ -6486,8 +6555,8 @@ export class ModernRenderer implements IModernRenderer {
     const geom = tv.geom!;
     const terrain = terrainField.zAt(smp.gx, smp.gy);
     if (tv.kind !== 'bus' && tv.kind !== 'tram') return { liftPx: terrain, inTunnel: false };
-    const a = geom.cells[smp.lo];
-    const b = geom.cells[smp.hi];
+    const a = tv.road ? tv.road.from : geom.cells[smp.lo];
+    const b = tv.road ? tv.road.to : geom.cells[smp.hi];
     if (a < 0 || b < 0) return { liftPx: terrain, inTunnel: false };
     vehicleRoadLift(grid, a, b, smp.t, this.vehicleLiftScratch, smp.gx, smp.gy);
     return { liftPx: this.vehicleLiftScratch.liftPx + terrain, inTunnel: this.vehicleLiftScratch.inTunnel };
@@ -6513,13 +6582,32 @@ export class ModernRenderer implements IModernRenderer {
       const geom = tv.geom;
       if (!geom) continue;
       const prevSeg = tv.segIdx;
-      advanceMover(tv, dt, speedMult);
+      const road = tv.road;
+      if (road) {
+        // Konumu genel trafikle birlikte planlandı (updateVehicles)
+        tv.segIdx = road.lastStop;
+        tv.nextStop = road.nextStop;
+        tv.dwell = road.dwell;
+        const spec = TRANSIT_SPEED[tv.kind];
+        tv.speedKmh = simPaused ? 0 : Math.round((road.vel / spec.tps) * spec.kmh);
+        if (!road.placed) {
+          tv.visible = false;
+          tv.sprite.visible = false;
+          continue;
+        }
+      } else advanceMover(tv, dt, speedMult);
       if (tv.segIdx !== prevSeg) {
         tv.originLabel = transitStopLabel(tv, tv.segIdx);
         tv.destLabel = transitStopLabel(tv, tv.nextStop);
       }
 
-      sampleRoute(geom, tv.dist, smp);
+      if (road) {
+        smp.gx = road.pose.x;
+        smp.gy = road.pose.y;
+        smp.dx = road.pose.hx;
+        smp.dy = road.pose.hy;
+        smp.t = road.t;
+      } else sampleRoute(geom, tv.dist, smp);
       const fx = smp.gx;
       const fy = smp.gy;
       const { liftPx, inTunnel } = this.transitLiftAt(tv, smp);
@@ -6529,7 +6617,7 @@ export class ModernRenderer implements IModernRenderer {
       tv.curGy = fy;
       tv.screenX = sx;
       tv.screenY = sy;
-      tv.t = geom.total > 0 ? tv.dist / geom.total : 0;
+      tv.t = road ? road.t : geom.total > 0 ? tv.dist / geom.total : 0;
 
       const inView = sx >= visBounds.minX && sx <= visBounds.maxX && sy >= visBounds.minY && sy <= visBounds.maxY;
 
@@ -7453,6 +7541,7 @@ export class ModernRenderer implements IModernRenderer {
     return this.isWideRoadCode(road[fromCell]) && this.isWideRoadCode(road[toCell]) ? id & 1 : 0;
   }
 
+  /** 1: kavşak, 2: hat aracının yol ortasında geri döndüğü karo (sinyalsiz geçiş noktası). */
   private refreshJunctionMask(): Uint8Array {
     const grid = this.game.state.grid;
     const { w, h, road } = grid;
@@ -7472,6 +7561,8 @@ export class ModernRenderer implements IModernRenderer {
       if (y < h - 1 && road[idx + w] > 0 && roadStepLinked(grid, idx, idx + w, 1)) n++;
       if (n >= 3 && !hasRoadCrossing(grid, idx)) mask[idx] = 1;
     }
+    for (const idx of this.transitTurns) if (mask[idx] === 0) mask[idx] = 2;
+    this.transitTraffic.invalidate();
     this.junctionMask = mask;
     this.junctionMaskHash = this.lastRoadGridHash;
     this.signalGreenCache.clear();
@@ -7503,8 +7594,9 @@ export class ModernRenderer implements IModernRenderer {
     edgeSlot: (from: number, dir: number, id: number) =>
       this.edgeSlot(from, from + TRAFFIC_DIR_DX[dir] + TRAFFIC_DIR_DY[dir] * this.game.state.grid.w, id),
     laneOffset: (cell: number, slot: number) => this.vehicleLaneDist(this.game.state.grid.road[cell], slot),
-    isJunction: (cell: number) => this.junctionMask !== null && this.junctionMask[cell] === 1,
+    isJunction: (cell: number) => this.junctionMask !== null && this.junctionMask[cell] !== 0,
     signalAxis: (cell: number) => {
+      if (this.junctionMask?.[cell] !== 1) return -1;
       const green = this.junctionSignalGreen(cell);
       if (green < 0) return -1;
       const cycle = 2 * (green + 1.2);
@@ -7517,6 +7609,17 @@ export class ModernRenderer implements IModernRenderer {
     },
   };
 
+  private readonly transitTraffic = new TransitTraffic({
+    world: this.trafficWorld,
+    isRoad: (cell) => this.game.state.grid.road[cell] > 0,
+    isClear: (x, y, dir, halfLen, margin) => this.isVehicleSpawnClear(x, y, dir, halfLen, null, margin),
+    isOpen: (cell, dir, kind) => {
+      const { grid } = this.game.state;
+      const to = cell + TRAFFIC_DIR_DX[dir] + TRAFFIC_DIR_DY[dir] * grid.w;
+      return trafficStepOpen(grid, cell % grid.w, Math.floor(cell / grid.w), dir) && transitCanUseRoad(kind, grid.road[to]);
+    },
+  });
+
   private parkVehicle(v: VehicleAgent, randomizeNext: boolean): void {
     v.parked = true;
     v.spawnRandom = randomizeNext;
@@ -7528,22 +7631,34 @@ export class ModernRenderer implements IModernRenderer {
   }
 
   /** Yeni doğan aracın konumu çevredeki araçlarla çakışmıyor mu (şerit-boyu + yanal denetim)? */
-  private isVehicleSpawnClear(px: number, py: number, dir: number, halfLen: number, self: VehicleAgent): boolean {
+  private isVehicleSpawnClear(
+    px: number,
+    py: number,
+    dir: number,
+    halfLen: number,
+    self: VehicleAgent | null,
+    margin = 0,
+  ): boolean {
     const dx = TRAFFIC_DIR_DX[dir];
     const dy = TRAFFIC_DIR_DY[dir];
-    for (let i = 0; i < this.vehicles.length; i++) {
-      const o = this.vehicles[i];
-      if (o === self || o.parked) continue;
-      const ox = o.curGx - px;
-      const oy = o.curGy - py;
-      if (Math.abs(ox) > 1.6 || Math.abs(oy) > 1.6) continue;
+    const clearOf = (gx: number, gy: number, otherHalf: number, vel: number): boolean => {
+      const ox = gx - px;
+      const oy = gy - py;
+      if (Math.abs(ox) > 1.6 || Math.abs(oy) > 1.6) return true;
       if (ox * ox + oy * oy < 0.09) return false;
       const lon = ox * dx + oy * dy;
       const lat = Math.abs(-ox * dy + oy * dx);
-      if (lat > 0.2) continue;
-      let need = halfLen + o.halfLen + TRAFFIC_MIN_GAP + 0.08;
-      if (lon < 0) need += (o.vel * o.vel) / (2 * TRAFFIC_DECEL);
-      if (Math.abs(lon) < need) return false;
+      if (lat > 0.2) return true;
+      let need = halfLen + otherHalf + TRAFFIC_MIN_GAP + 0.08 + margin;
+      if (lon < 0) need += (vel * vel) / (2 * TRAFFIC_DECEL);
+      return Math.abs(lon) >= need;
+    };
+    for (let i = 0; i < this.vehicles.length; i++) {
+      const o = this.vehicles[i];
+      if (o !== self && !o.parked && !clearOf(o.curGx, o.curGy, o.halfLen, o.vel)) return false;
+    }
+    for (const m of this.transitTraffic.movers) {
+      if (m.placed && !clearOf(m.pose.x, m.pose.y, m.halfLen, m.vel)) return false;
     }
     return true;
   }
@@ -7975,6 +8090,9 @@ export class ModernRenderer implements IModernRenderer {
     const vehicles = this.vehicles;
     const n = vehicles.length;
 
+    // 0) Yola çıkmayı bekleyen otobüs ve tramvaylar
+    this.transitTraffic.place(this.trafficPlanAgents, dt);
+
     // 1) Park halindeki araçları (yeni doğan / varmış) çakışmasız konumlara yerleştir (kare başına sınırlı)
     let placeBudget = 6;
     for (let i = 0; i < n && placeBudget > 0; i++) {
@@ -7985,8 +8103,9 @@ export class ModernRenderer implements IModernRenderer {
     }
 
     // 2) Rota doğrulama + ileri-bakış + planlayıcı girdisi
-    if (this.trafficPlanOut.free.length < n) {
-      this.trafficPlanOut = createTrafficPlanOutput(Math.max(n, 64) + 32);
+    const total = n + this.transitTraffic.movers.length;
+    if (this.trafficPlanOut.free.length < total) {
+      this.trafficPlanOut = createTrafficPlanOutput(Math.max(total, 64) + 32);
     }
     const agents = this.trafficPlanAgents;
     while (agents.length < n) {
@@ -8009,10 +8128,12 @@ export class ModernRenderer implements IModernRenderer {
         ahead: [],
       });
     }
-    agents.length = n;
+    agents.length = total;
     for (let i = 0; i < n; i++) {
       const v = vehicles[i];
       const ag = agents[i];
+      ag.holdT = undefined;
+      ag.stopIn = undefined;
       if (!v.parked) {
         const fromCell = v.gy * w + v.gx;
         const toCell = v.nextGy * w + v.nextGx;
@@ -8052,7 +8173,9 @@ export class ModernRenderer implements IModernRenderer {
 
     // 3) Şerit kovalı araç takibi + kavşak dur çizgisi / geçiş hakkı planı (O(n log n))
     const plan = this.trafficPlanOut;
+    this.transitTraffic.fill(agents, n);
     this.trafficPlanner.plan(agents, this.trafficWorld, plan);
+    this.transitTraffic.advance(agents, n, plan, simDt);
 
     const step = this.trafficStep;
     const pose = this.trafficPose;
@@ -10389,6 +10512,7 @@ export class ModernRenderer implements IModernRenderer {
       for (let k = 0; k < cars.length; k++) cars[k].destroy();
     }
     this.transitVehicles = [];
+    this.transitTraffic.setMovers([]);
   }
 
   private getPedestrianPoolSprite(index: number, tex: Texture): Sprite {

@@ -690,7 +690,7 @@ function ModernSetupScreen() {
 
         <div class="mod-setup-foot">
           <div class="mod-setup-hint">
-            {t('ui.setup.hint')} {t('ui.setup.saveNote')}
+            {t(modernCtl.touchUi ? 'ui.setup.hintTouch' : 'ui.setup.hint')} {t('ui.setup.saveNote')}
           </div>
           <button class="mod-btn-coral mod-launch-btn" disabled={busy} onClick={onLaunch}>
             {busy ? t('ui.setup.launching') : t('ui.setup.launch')}
@@ -710,6 +710,17 @@ function ModernMapEditorBar() {
   const isTerraform = tool.kind === 'terraform';
   const isHighway = tool.kind === 'road' && tool.roadType === 'highway';
   const isBulldoze = tool.kind === 'bulldoze';
+  const undoBtn = (
+    <button
+      type="button"
+      class="mod-icon-btn"
+      disabled={!modernCtl.canUndo()}
+      title={t('ui.undoTitle')}
+      onClick={() => modernCtl.undoLastAction()}
+    >
+      ↩
+    </button>
+  );
 
   return (
     <header class="mod-editor-bar">
@@ -723,6 +734,21 @@ function ModernMapEditorBar() {
           placeholder={t('ui.editor.namePlaceholder')}
           onInput={(e) => modernCtl.setEditorMapName((e.target as HTMLInputElement).value)}
         />
+        {/* Dokunmatikte kayan araç şeridinin sonunda kaybolmasın; klavye olmadığı için yineleme de burada */}
+        {modernCtl.touchUi && (
+          <>
+            {undoBtn}
+            <button
+              type="button"
+              class="mod-icon-btn"
+              disabled={!modernCtl.canRedo()}
+              title={t('ui.redoTitle')}
+              onClick={() => modernCtl.redoLastAction()}
+            >
+              ↪
+            </button>
+          </>
+        )}
       </div>
 
       <div class="mod-editor-tools">
@@ -791,15 +817,7 @@ function ModernMapEditorBar() {
           </div>
         )}
 
-        <button
-          type="button"
-          class="mod-icon-btn"
-          disabled={!modernCtl.canUndo()}
-          title={t('ui.undoTitle')}
-          onClick={() => modernCtl.undoLastAction()}
-        >
-          ↩
-        </button>
+        {!modernCtl.touchUi && undoBtn}
       </div>
 
       <div class="mod-editor-actions">

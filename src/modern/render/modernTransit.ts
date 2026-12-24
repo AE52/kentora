@@ -7,6 +7,8 @@ import type { ModernCityState, ModernGrid, ModernTransitKind, ModernTransitLine 
 import { deckField } from './deckProfile';
 import { terrainField } from './modernTerrain';
 import { roundaboutCells, routeRingAt, sampleRouteRing, type RouteRing } from './transitRoundabout';
+import { transitRoadRoute, tramRails, type TramRail, type TransitRoadRoute } from './transitTraffic';
+import type { TrafficPlanWorld } from './vehicleTraffic';
 
 const HALF_W = 32;
 const HALF_H = 16;
@@ -61,7 +63,7 @@ export interface TransitRouteGeom {
   cells: Int32Array;
   /** Nokta başına, hareket ekseninde kullanılan yol katmanının tabliye yüksekliği (px). */
   lift: Float32Array;
-  /** Dönel kavşaktan geçen otobüs hattında nokta başına halka yolu. */
+  /** Dönel kavşaktan geçen otobüs/tramvay hattında nokta başına halka yolu. */
   rings?: Array<RouteRing | null>;
 }
 
@@ -173,7 +175,7 @@ export function buildRouteGeom(
     ys[i] = cys[i] + ny;
   }
   let rings: Array<RouteRing | null> | undefined;
-  if (line.kind === 'bus' && roundabouts && roundabouts.size > 0) {
+  if (onRoads && roundabouts && roundabouts.size > 0) {
     const list = pts.map((_, i) => routeRingAt(pts, i, closed, cells[i], roundabouts, laneDist));
     if (list.some((r) => r !== null)) rings = list;
   }
@@ -341,6 +343,16 @@ interface StopVisual {
 const STEEL = 0xb9c2cc;
 const STEEL_DARK = 0x4b5563;
 
+/** Tramvay güzergâhındaki yol türleri: yol genişleyince ray yeni şeridine çizilir. */
+function tramRoadSignature(state: ModernCityState): number {
+  let h = 0;
+  for (const l of state.transitLines ?? []) {
+    if (l.kind !== 'tram' || !l.path) continue;
+    for (const p of l.path) h = (Math.imul(h, 31) + state.grid.road[p.y * state.grid.w + p.x] + 1) | 0;
+  }
+  return h;
+}
+
 /**
  * Toplu taşıma katmanları:
  *  - groundLayer: raylar, durak sundurmaları, metro girişleri, iskeleler (zemin seviyesinde)
@@ -375,7 +387,7 @@ export class ModernTransitView {
   static lineSignature(state: ModernCityState): string {
     const lines = state.transitLines;
     if (!lines || lines.length === 0) return '';
-    let sig = lines.some((l) => l.kind === 'bus') ? `${[...roundaboutCells(state)].join(',')}#` : '';
+    let sig = lines.some((l) => l.kind === 'bus' || l.kind === 'tram') ? `${[...roundaboutCells(state)].join(',')}#` : '';
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       sig += `${l.id}:${l.kind}:${l.color}:${l.vehicleCount}:${l.routeRev ?? 0}:${l.path?.length ?? 0}:${l.stops.length}:${l.broken ? 1 : 0}|`;
@@ -386,19 +398,19 @@ export class ModernTransitView {
   /**
    * Statik katmanları yeniden çizer. Hat kümesi değiştiyse `true` döner (araçlar yeniden kurulmalı).
    */
-  rebuild(state: ModernCityState, mode: TransitViewMode): boolean {
+  rebuild(state: ModernCityState, mode: TransitViewMode, world: TrafficPlanWorld): boolean {
     const lineSig = ModernTransitView.lineSignature(state);
     const hubs = state.transitTransfers?.hubCells ?? [];
     let hubSig = '';
     for (let i = 0; i < hubs.length; i++) hubSig += `${hubs[i].x},${hubs[i].y},${hubs[i].modes};`;
-    const staticSig = `${deckField.version}~${lineSig}#${hubSig}#${mode.showRoutes ? 1 : 0}${mode.underground ? 1 : 0}`;
+    const staticSig = `${deckField.version}~${lineSig}#${tramRoadSignature(state)}#${hubSig}#${mode.showRoutes ? 1 : 0}${mode.underground ? 1 : 0}`;
     const linesChanged = lineSig !== this.lastLineSig;
     this.mode = mode;
     this.routeLayer.visible = mode.showRoutes || mode.underground || this.draft !== null;
     if (staticSig === this.lastStaticSig) return linesChanged;
     this.lastStaticSig = staticSig;
     this.lastLineSig = lineSig;
-    this.drawGround(state);
+    this.drawGround(state, world);
     this.drawRoutes(state, mode);
     return linesChanged;
   }
@@ -415,7 +427,7 @@ export class ModernTransitView {
 
   // --- Zemin: raylar + duraklar ---
 
-  private drawGround(state: ModernCityState): void {
+  private drawGround(state: ModernCityState, world: TrafficPlanWorld): void {
     const tg = this.trackG;
     const sg = this.stopG;
     tg.clear();
@@ -500,38 +512,17 @@ export class ModernTransitView {
       if (crossings.size > 0) tg.stroke({ width: 1.6, color: 0xf8fafc, alpha: 0.95 });
     }
 
-    // 2) Tramvay rayları: yol üzerinde, kullanılan şeritte
-    const tramDone = new Set<string>();
-    let anyTram = false;
-    for (let li = 0; li < lines.length; li++) {
-      const l = lines[li];
-      if (l.kind !== 'tram') continue;
-      const geom = buildRouteGeom(l, grid, TRANSIT_SPEED.tram.lane);
-      if (!geom) continue;
-      const n = geom.xs.length;
-      for (let i = 1; i < n; i++) {
-        const key = `${geom.xs[i - 1].toFixed(2)},${geom.ys[i - 1].toFixed(2)},${geom.xs[i].toFixed(2)},${geom.ys[i].toFixed(2)}`;
-        if (tramDone.has(key)) continue;
-        tramDone.add(key);
-        anyTram = true;
-        for (const off of [-0.055, 0.055]) {
-          this.lineOffset(tg, geom.xs[i - 1], geom.ys[i - 1], geom.xs[i], geom.ys[i], off, 0, geom.lift[i - 1], geom.lift[i]);
-        }
-      }
+    // 2) Tramvay rayları: araçların izlediği şeritte; köşede yay, dönel kavşakta adanın çevresinde
+    const tramRoutes: TransitRoadRoute[] = [];
+    for (const l of lines) {
+      const route = l.kind === 'tram' ? transitRoadRoute(l) : null;
+      if (route) tramRoutes.push(route);
     }
-    if (anyTram) {
+    if (tramRoutes.length > 0) {
+      const rails = tramRails(world, tramRoutes);
+      for (const rail of rails) this.railLines(tg, grid, rail);
       tg.stroke({ width: 2.4, color: STEEL_DARK, alpha: 0.55 });
-      for (let li = 0; li < lines.length; li++) {
-        const l = lines[li];
-        if (l.kind !== 'tram') continue;
-        const geom = buildRouteGeom(l, grid, TRANSIT_SPEED.tram.lane);
-        if (!geom) continue;
-        for (let i = 1; i < geom.xs.length; i++) {
-          for (const off of [-0.055, 0.055]) {
-            this.lineOffset(tg, geom.xs[i - 1], geom.ys[i - 1], geom.xs[i], geom.ys[i], off, 0, geom.lift[i - 1], geom.lift[i]);
-          }
-        }
-      }
+      for (const rail of rails) this.railLines(tg, grid, rail);
       tg.stroke({ width: 1.0, color: STEEL, alpha: 0.9 });
     }
 
@@ -556,6 +547,24 @@ export class ModernTransitView {
           this.drawFerryPier(sg, s, state);
           break;
       }
+    }
+  }
+
+  /** Bir ray parçasının iki çizgisi; yükseklik parçanın iki karosu arasında tabliyeyi izler. */
+  private railLines(g: Graphics, grid: ModernGrid, rail: TramRail): void {
+    const axis = rail.dir & 1 ? AXIS_NS : AXIS_EW;
+    const liftOf = (cell: number): number =>
+      deckField.surfaceZOnAxis(grid, cell, axis) - terrainField.zAt((cell % grid.w) + 0.5, Math.floor(cell / grid.w) + 0.5);
+    const la = liftOf(rail.from);
+    const lb = liftOf(rail.to);
+    for (const off of [-0.055, 0.055]) {
+      rail.pts.forEach((p, i) => {
+        const x = p.x - p.hy * off;
+        const y = p.y + p.hx * off;
+        const sy = isoY(x, y) - (la + (lb - la) * p.t);
+        if (i === 0) g.moveTo(isoX(x, y), sy);
+        else g.lineTo(isoX(x, y), sy);
+      });
     }
   }
 

@@ -1,6 +1,7 @@
 // Kentora — dokunmatik durum makinesi: gezinme, çizim, iki parmağa geçişte iptal, uzun basış.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TouchInput, type TouchToolMode } from '../src/modern/input/touchInput';
+import { ModernCamera } from '../src/modern/render/modernCamera';
 
 let mode: TouchToolMode;
 let log: string[];
@@ -92,5 +93,53 @@ describe('dokunmatik girdi', () => {
     vi.advanceTimersByTime(700);
     input.up(1, 10, 10, 1500);
     expect(log).toEqual(['long', 'long', 'tap 10,10']);
+  });
+});
+
+describe('iki parmakla gezinme ve yakınlaştırma sınırı', () => {
+  function rig(zoom: number) {
+    const world = {
+      x: 0,
+      y: 0,
+      scale: { x: zoom, set: (v: number) => void (world.scale.x = v) },
+      position: { set: (x: number, y: number) => ((world.x = x), (world.y = y)) },
+    };
+    const canvas = { clientWidth: 390, clientHeight: 844, getBoundingClientRect: () => ({ left: 0, top: 0, width: 390, height: 844 }) };
+    const cam = new ModernCamera(world as never, canvas as never);
+    const noop = () => {};
+    const t = new TouchInput({
+      mode: () => 'drag', tap: noop, drawStart: noop, drawMove: noop, drawEnd: noop, drawCancel: noop, aimMove: noop, aimEnd: noop,
+      longPress: () => false, panBy: noop, fling: noop,
+      pinchStart: () => cam.beginPinch(),
+      pinch: (a, b, s) => cam.pinchBy(a.x, a.y, b.x, b.y, s),
+    });
+    /** Parmaklar gerçek aygıttaki gibi sırayla ilerler. */
+    const slide = (dx: number, spread = 0) => {
+      t.down(1, 160, 400);
+      t.down(2, 230, 400);
+      for (let i = 1; i <= 10; i++) {
+        t.move(1, 160 + dx * i - spread * i, 400, i * 16);
+        t.move(2, 230 + dx * i + spread * i, 400, i * 16);
+      }
+      t.up(1, 0, 0, 200);
+      t.up(2, 0, 0, 200);
+    };
+    return { cam, slide, zoom: () => world.scale.x };
+  }
+
+  it('en uzak ve en yakın sınırda kaydırmak ölçeği değiştirmez', () => {
+    for (const [limit, dx] of [[0.28, -7], [0.28, 7], [2.6, -7], [2.6, 7]] as const) {
+      const r = rig(limit);
+      r.slide(dx);
+      expect(r.zoom(), `${limit} ${dx}`).toBeCloseTo(limit, 6);
+    }
+  });
+
+  it('kıstırma sınırda durur, sonraki hareket kaldığı yerden sürer', () => {
+    const r = rig(1);
+    r.slide(0, 20);
+    expect(r.zoom()).toBe(2.6);
+    r.slide(0, -2);
+    expect(r.zoom()).toBeCloseTo((2.6 * 30) / 70, 3);
   });
 });

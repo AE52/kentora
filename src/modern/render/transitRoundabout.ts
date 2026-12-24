@@ -1,7 +1,8 @@
-// Kentora — Otobüslerin dönel kavşakta adanın çevresinden dolaşması.
+// Kentora — Otobüs ve tramvayların dönel kavşakta adanın çevresinden dolaşması.
 //
 // Hat güzergâhı karo merkezlerinden geçer; dönel kavşağa denk gelen noktada düz çizgi yerine genel
-// trafikle aynı halka yolu (roundaboutPath) izlenir. Tramvay rayı adayı ortadan geçtiği için kapsam dışıdır.
+// trafikle aynı halka yolu (roundaboutPath) izlenir. Araçların kendisi transitTraffic.ts ile genel
+// trafiğe katılır; buradaki geometri güzergâh çizgileri ile trafiğe giremeyen hatlar içindir.
 
 import { isElevatedRoadCode, roadStepLinked } from '../sim/roadElevation';
 import type { ModernCityState } from '../sim/types';

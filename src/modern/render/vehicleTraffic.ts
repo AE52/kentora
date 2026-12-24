@@ -102,6 +102,10 @@ export interface TrafficPlanAgent {
   endT: number;
   /** Bu kenardan sonraki kenarların yönleri (ahead[0] === nextDir); bitişik kavşak zinciri için. */
   ahead?: readonly number[];
+  /** Araç bu kenarda t = holdT'de duracak (durak); oradan ayrılana kadar kavşak için geçiş hakkı istemez. */
+  holdT?: number;
+  /** Duracağı yere kalan mesafe (sonraki kenarlarda da olabilir): arkadakiler kavşağa girerken hesaba katar. */
+  stopIn?: number;
 }
 
 export interface TrafficPlanWorld {
@@ -158,6 +162,29 @@ interface JunctionRequest extends JunctionMove {
   id: number;
 }
 
+/** Çıkışı dolu olduğu için uzun bekleyen kuyruk başı (kilit çözümü için). */
+interface FullExit {
+  req: JunctionRequest;
+  moves: Array<JunctionMove & { cell: number }>;
+  /** Çıkış şeridinin sonundaki araç ve sığmak için eksik olan boy. */
+  leader: number;
+  short: number;
+  /** Dur çizgisi hesaba katılmadan ilerleyebileceği mesafe. */
+  free: number;
+}
+
+/** Kuyrukların birbirini halka biçiminde beklediği bu kadar (sn) sürerse hepsi birlikte ilerler. */
+export const TRAFFIC_ROTATE_WAIT = 6;
+/** Halkada kırmızıda bekleyen varsa önce ışıkların çözmesi beklenir (sn). */
+const ROTATE_RED_WAIT = 30;
+/** Işıkta bu kadar bekleyen, kırmızıda da çelişen yeni girişleri durdurur (yeşilde kutu boş olsun). */
+const RED_YIELD_WAIT = 40;
+/** Girişi halka kapatacağı için bekleyen, bu süreden sonra (aralıklı olarak) halkadaki şeritlere yeni girişi durdurur. */
+const RING_CLEAR_WAIT = 12;
+
+/** Çıkışta bundan az yer kalacaksa (en uzun aracın boyu) giriş öncesi halka denetimi yapılır. */
+const RING_ROOM = 0.68;
+
 const FREE_ROAD = 9;
 /**
  * Sağa dönüş yayı köşeyi keser: t ekseninde 2R süren yay gerçekte çok daha kısadır.
@@ -195,7 +222,8 @@ const NO_WORLD_WIDTH = 0;
  *
  * Kilitlenmeme: araç bir kavşağa ancak yolundaki bütün bitişik kavşaklar (arada kuyruk yeri olmayan zincir)
  * ve zincirin sonundaki çıkış şeridi uygunsa girer. İçeri giren araç hiçbir zaman başka bir geçiş hakkı
- * beklemez; dolayısıyla kavşak kutuları boşalır.
+ * beklemez; dolayısıyla kavşak kutuları boşalır. Dolu şeritler birbirini halka biçiminde beklerse (her kuyruğun
+ * başı bir sonraki dolu şeride girecekse) kuyruk başları aynı anda ilerler: herkes öndekinin boşalttığı yere geçer.
  */
 export class TrafficPlanner {
   private buckets = new Map<number, number[]>();
@@ -207,6 +235,17 @@ export class TrafficPlanner {
   /** Aracın kesin ilerleyebileceği mesafe (dur çizgisi dahil) ve kenar üzerindeki gerçek konumu. */
   private sure = new Float64Array(0);
   private xs = new Float64Array(0);
+  /** Şeritte önündeki araç (yoksa -1). */
+  private leads = new Int32Array(0);
+  /** Son `exitRoom` çağrısı: çıkıştaki kuyruğun son aracı (yoksa -1) ve eksik kalan boy. */
+  private roomLeader = -1;
+  private roomShort = 0;
+  /** Aynı çağrı: çıkışa gitmekte olan (henüz kavşakta) araçlardan biri, yoksa -1. */
+  private roomQueued = -1;
+  /** Son `closesRing` çağrısında bulunan halkanın, benim gireceğim dışındaki dolu şeritleri. */
+  private ringLanes: Array<JunctionMove & { cell: number }> = [];
+  /** Birlikte ilerlemek için kutuların boşalmasını bekleyen halkanın hareketleri: bu kareden sonra yeni giriş almaz. */
+  private ringMoves: Array<JunctionMove & { cell: number }> = [];
 
   private isRb(cell: number): boolean {
     return this.world.isRoundabout !== undefined && this.world.isRoundabout(cell);
@@ -301,6 +340,7 @@ export class TrafficPlanner {
         const l = this.agents[h.idx];
         if (l.from === cell && l.dir === out) continue;
         sum += 2 * l.halfLen + TRAFFIC_MIN_GAP;
+        this.roomQueued = h.idx;
       }
     }
     return sum;
@@ -310,25 +350,29 @@ export class TrafficPlanner {
    * Zincirdeki kavşakları `moves`'a yazar ve zincir sonundaki şeritte aracın kutudan tamamen çıkacağı
    * kadar yer olup olmadığını döndürür.
    */
-  private exitRoom(i: number, req: JunctionRequest, moves: Array<JunctionMove & { cell: number }>): boolean {
+  private exitRoom(i: number, req: JunctionMove & { cell: number }, moves: Array<JunctionMove & { cell: number }>, k0 = 0): boolean {
     const a = this.agents[i];
-    const { world, buckets, agents } = this;
+    const { world, buckets, agents, sure } = this;
     let cell = req.cell;
     let out = req.outDir;
     let slot = req.outSlot;
+    this.roomLeader = -1;
+    this.roomQueued = -1;
+    this.roomShort = Infinity;
     moves.length = 0;
     moves.push(req);
     let queued = this.queuedFor(cell, out, slot, i);
     let need = this.half(cell) + 2 * a.halfLen + queued;
     const ahead = a.ahead;
     const canWalk = !!world.width && !!ahead;
-    let k = 1;
+    let k = k0 + 1;
     // Zincir: arada beklenemeyen bitişik kavşaklar. Bu kenarlardaki araçlar da zincirin sahibidir ve beklemeden boşaltır.
     while (canWalk && k < ahead.length) {
       const next = this.step(cell, out);
       if (!world.isJunction(next) || !this.chained(cell, next, a.halfLen)) break;
       const nextOut = ahead[k];
       slot = this.slotOf(next, nextOut, a.id);
+      this.roomQueued = -1;
       moves.push({ idx: i, inDir: out, outDir: nextOut, outSlot: slot, cell: next });
       queued = this.queuedFor(next, nextOut, slot, i);
       need = this.half(next) + 2 * a.halfLen + queued;
@@ -342,10 +386,15 @@ export class TrafficPlanner {
     let leader = -1;
     let at = 0;
     const corners: number[] = [];
+    /** Aynı şeritte ilk aracın önündekiler: araç sırası, bulunduğu kenar. */
+    const beyond: number[] = [];
     for (let base = 0; base < 4; base++) {
-      const eb = leader < 0 ? buckets.get(trafficEdgeKey(cell, out, slot)) : undefined;
-      if (eb && eb.length > 0) {
+      const eb = buckets.get(trafficEdgeKey(cell, out, slot));
+      if (eb && leader >= 0) {
+        for (let q = 0; q < eb.length; q++) beyond.push(eb[q], base);
+      } else if (eb && eb.length > 0) {
         leader = eb[0] === i ? (eb.length > 1 ? eb[1] : -1) : eb[0];
+        for (let q = eb.indexOf(leader) + 1; q < eb.length && leader >= 0; q++) beyond.push(eb[q], base);
         if (leader >= 0) {
           // Öndeki aracın kesin ilerleyebileceği yol da yer sayılır (akan kuyruk kavşağı kesmesin)
           const e = agents[leader];
@@ -359,8 +408,13 @@ export class TrafficPlanner {
       }
       if (!canWalk) break;
       if (k >= ahead.length) {
-        // Yolun sonu: önümdekiler hedef karonun ötesindeki kavşağı bekliyor olabilir
-        if (base < 1 && (leader >= 0 || queued > 0)) line = base + 1;
+        // Yolun sonu: önümdekiler hedef karodaki ya da ötesindeki kavşağı bekliyor olabilir
+        // (önü boşsa hedefinde kaybolacağı için yer aranmaz)
+        if (leader >= 0 || queued > 0) {
+          const end = this.step(cell, out);
+          if (world.isJunction(end)) line = base + 1 - this.stop(end);
+          else if (base < 1) line = base + 1;
+        }
         break;
       }
       const next = this.step(cell, out);
@@ -375,17 +429,155 @@ export class TrafficPlanner {
       out = nextOut;
       k++;
     }
+    this.roomShort = need - line;
     if (leader < 0 && queued === 0) return line >= need;
     // Köşeyi kesen sağ dönüşte kuyruğa kalan gerçek mesafe t farkından kısadır
     let cut = 0;
     if (leader < 0) {
       for (let c = 0; c < corners.length; c++) cut += rightArcShortfall(rest, line - a.halfLen, corners[c], true);
+      this.roomShort += cut;
       return line - cut >= need;
     }
     const e = agents[leader];
     at = Math.min(at, line - e.halfLen);
+    // Daha ileride duran biri varsa ilk araç ancak aradakiler kadar gerisine ilerleyebilir
+    let between = e.halfLen + TRAFFIC_MIN_GAP;
+    for (let q = 0; q < beyond.length; q += 2) {
+      const v = agents[beyond[q]];
+      if (beyond[q] === i) break;
+      const p = beyond[q + 1] + v.t + Math.max(0, sure[beyond[q]]);
+      let back = p - v.halfLen - between;
+      for (let c = 0; c < corners.length; c++) back -= rightArcShortfall(back, p, corners[c], true);
+      at = Math.min(at, back);
+      between += 2 * v.halfLen + TRAFFIC_MIN_GAP;
+    }
     for (let c = 0; c < corners.length; c++) cut += rightArcShortfall(rest, at, corners[c], true);
-    return at - cut - e.halfLen - TRAFFIC_MIN_GAP >= need;
+    this.roomShort = need - (at - cut - e.halfLen - TRAFFIC_MIN_GAP);
+    this.roomLeader = leader;
+    return this.roomShort <= 0;
+  }
+
+  /** `cell` karosundan `out` yönünde giden aracın önüne çıkacak ilk kavşak; yolu ondan önce bitiyorsa null. */
+  private nextBox(i: number, cell: number, out: number, k: number): (JunctionMove & { cell: number; k: number }) | null {
+    const a = this.agents[i];
+    const ahead = a.ahead ?? [];
+    let c = cell;
+    let o = out;
+    for (; k < ahead.length; k++) {
+      c = this.step(c, o);
+      if (this.world.isJunction(c)) {
+        return { idx: i, inDir: o, outDir: ahead[k], outSlot: this.slotOf(c, ahead[k], a.id), cell: c, k };
+      }
+      o = ahead[k];
+    }
+    return null;
+  }
+
+  /** Şeridin sonundaki araçtan öne doğru: kavşağa en yakın araç (kuyruk başı). */
+  private headOf(i: number): number {
+    for (let hop = 0; hop < 64; hop++) {
+      const l = this.leads[i];
+      if (l < 0) return i;
+      const a = this.agents[i];
+      if (this.world.isJunction(a.to) && (this.agents[l].from !== a.from || this.agents[l].dir !== a.dir)) return i;
+      i = l;
+    }
+    return i;
+  }
+
+  /**
+   * Bu giriş, çıkış şeridini doldurup dolu şeritlerden bir halka kapatır mı? Dolan şeridin kuyruk başından
+   * başlayarak her başın gideceği şeride bakılır: yeri olan birine ulaşılırsa akış sürer, başa dönülürse
+   * kimse kımıldayamaz. `moves`: `exitRoom`'un az önce yazdığı zincir.
+   */
+  private closesRing(i: number, moves: ReadonlyArray<JunctionMove & { cell: number }>): boolean {
+    if (!this.world.width || -this.roomShort >= RING_ROOM) return false;
+    const last = moves[moves.length - 1];
+    let x = this.roomLeader >= 0 ? this.headOf(this.roomLeader) : this.roomQueued >= 0 ? this.roomQueued : i;
+    const self = this.agents[i];
+    // Girmiş say: benim kaplayacağım yer sonraki sorularda dolu görünsün
+    this.addHold(last.cell, { ...last, physical: false });
+    const scratch: Array<JunctionMove & { cell: number }> = [];
+    const seen = new Set<number>();
+    this.ringLanes = [];
+    let closed = false;
+    for (let hop = 0; hop < 48; hop++) {
+      if (seen.has(x)) {
+        closed = true;
+        break;
+      }
+      seen.add(x);
+      const a = this.agents[x];
+      const box = x === i ? this.nextBox(i, last.cell, last.outDir, moves.length) : this.nextBox(x, a.from, a.dir, 0);
+      if (!box || this.exitRoom(x, box, scratch, box.k)) break;
+      this.ringLanes.push({ ...scratch[scratch.length - 1], inDir: -1 });
+      const y = this.roomLeader >= 0 ? this.headOf(this.roomLeader) : this.roomQueued;
+      if (y < 0) break;
+      // Şu an beklediğim şeride varıldı: ben çıkınca boşalan yer yetiyorsa sorun yok
+      if (y === i && this.roomLeader >= 0) {
+        closed = this.roomShort > 2 * self.halfLen + TRAFFIC_MIN_GAP;
+        break;
+      }
+      x = y;
+    }
+    this.holds.get(last.cell)!.pop();
+    return closed;
+  }
+
+  /**
+   * Birbirinin çıkışını kapatan dolu şeritlerden oluşan bir halka bulursa hepsinin kuyruk başına aynı anda izin
+   * verir. Giren araç, önündeki kuyruk başının boşalttığı yere sığmalıdır; kutular boş ve hareketler uyumlu olmalıdır.
+   */
+  private rotate(full: readonly FullExit[], out: TrafficPlanOutput): void {
+    const byIdx = new Map<number, FullExit>();
+    for (const f of full) byIdx.set(f.req.idx, f);
+    const nextOf = (f: FullExit): FullExit | undefined => byIdx.get(this.headOf(f.leader));
+    const seen = new Map<FullExit, number>();
+    full.forEach((start, round) => {
+      const trail: FullExit[] = [];
+      let f: FullExit | undefined = start;
+      while (f && !seen.has(f)) {
+        seen.set(f, round);
+        trail.push(f);
+        f = nextOf(f);
+      }
+      if (!f || seen.get(f) !== round) return;
+      const ring = trail.slice(trail.indexOf(f));
+      if (!this.fitsRing(ring)) return;
+      if (!this.boxesFree(ring)) {
+        for (const g of ring) this.ringMoves.push(...g.moves);
+      } else {
+        for (const g of ring) {
+          const i = g.req.idx;
+          out.granted[i] = 1;
+          out.blocked[i] = 0;
+          out.roomDirs[i] = 0;
+          out.free[i] = g.free;
+          if (this.isRb(g.req.cell)) this.addMember(g.req.cell, this.memberOf(i, true));
+          g.moves.forEach((mv, m) => this.addHold(mv.cell, { ...mv, physical: m === 0 }));
+        }
+      }
+    });
+  }
+
+  /** Halkadaki her araç, bir sonrakinin boşaltacağı yere sığıyor mu (ışık ve hareketler uygun mu)? */
+  private fitsRing(ring: readonly FullExit[]): boolean {
+    if (ring.length < 2) return false;
+    return ring.every((f, k) => {
+      const next = this.agents[ring[(k + 1) % ring.length].req.idx];
+      const sig = this.isRb(f.req.cell) ? -1 : this.world.signalAxis(f.req.cell);
+      if (sig >= 0 && sig !== (f.req.inDir & 1) && f.req.wait < ROTATE_RED_WAIT) return false;
+      if (f.req.stopFree > 0.009 || f.short > 2 * next.halfLen + TRAFFIC_MIN_GAP) return false;
+      return ring.every(
+        (g) => g === f || f.moves.every((mv) => g.moves.every((o) => o.cell !== mv.cell || this.compatible(mv.cell, mv, o))),
+      );
+    });
+  }
+
+  private boxesFree(ring: readonly FullExit[]): boolean {
+    return ring.every((f) =>
+      f.moves.every((mv) => (this.holds.get(mv.cell) ?? []).every((h) => h.idx === f.req.idx || this.compatible(mv.cell, mv, h))),
+    );
   }
 
   /** Kavşağın `dir` çıkış şeridinin başında aracın sığacağı boşluk var mı? */
@@ -423,7 +615,9 @@ export class TrafficPlanner {
     if (this.sure.length < n) {
       this.sure = new Float64Array(n + 32);
       this.xs = new Float64Array(n + 32);
+      this.leads = new Int32Array(n + 32);
     }
+    const leads = this.leads;
     const sure = this.sure;
     const xs = this.xs;
 
@@ -495,10 +689,12 @@ export class TrafficPlanner {
         const ax = xs[i];
         // Varış noktasını biraz aşabilmeli (fren eğrisi asimptotik yaklaşmasın)
         let f = a.endT < 1 ? a.endT + 0.05 - a.t : FREE_ROAD;
+        if (a.holdT !== undefined) f = Math.min(f, a.holdT - ax);
         const fromRb = this.isRb(a.from);
         const toRb = this.isRb(a.to);
         const myRightEnd = !toRb && isRightTurn(a.dir, a.nextDir);
         const myRightStart = !fromRb && isRightTurn(a.prevDir, a.dir);
+        leads[i] = k + 1 < b.length ? b[k + 1] : -1;
         if (k + 1 < b.length) {
           const l = agents[b[k + 1]];
           let d = xs[b[k + 1]] - ax;
@@ -511,6 +707,7 @@ export class TrafficPlanner {
           const nb = buckets.get(trafficEdgeKey(a.to, a.nextDir, a.nextSlot));
           if (nb && nb.length > 0) {
             const l = agents[nb[0]];
+            leads[i] = nb[0];
             let d = 1 - ax + xs[nb[0]];
             d -= rightArcShortfall(a.t, 1 + l.t, 0, myRightStart);
             d -= rightArcShortfall(a.t, 1 + l.t, 1, myRightEnd || isRightTurn(l.prevDir, l.dir));
@@ -553,15 +750,15 @@ export class TrafficPlanner {
     }
 
     // 4) Kuyruk başları dur çizgisinde geçiş hakkı ister
-    for (let i = 0; i < n; i++) sure[i] = free[i];
+    for (let i = 0; i < n; i++) sure[i] = Math.min(free[i], agents[i].stopIn ?? FREE_ROAD);
     for (const b of buckets.values()) {
       for (let k = b.length - 1; k >= 0; k--) {
         const i = b[k];
         if (committed[i]) continue;
         const a = agents[i];
-        if (a.nextDir < 0 || a.endT < 1 || !world.isJunction(a.to)) break;
+        if (a.nextDir < 0 || a.endT < 1 || a.holdT !== undefined || !world.isJunction(a.to)) break;
         const stopFree = 1 - this.stop(a.to) - a.halfLen - a.t;
-        sure[i] = Math.min(free[i], stopFree);
+        sure[i] = Math.min(sure[i], stopFree);
         if (stopFree <= TRAFFIC_REQUEST_ZONE) {
           requesting[i] = 1;
           requests.push({
@@ -587,8 +784,15 @@ export class TrafficPlanner {
       requests.sort((x, y) => y.wait - x.wait || x.stopFree - y.stopFree || x.id - y.id);
     }
     /** Uzun bekleyip reddedilen istekler: çelişen yeni girişler durur (açlık önleme). */
-    const waiting = new Map<number, Array<JunctionMove & { exitOnly: boolean }>>();
+    const waiting = new Map<number, Array<JunctionMove & { exitOnly: boolean; head?: number }>>();
     const moves: Array<JunctionMove & { cell: number }> = [];
+    const full: FullExit[] = [];
+    for (const mv of this.ringMoves) {
+      const wl = waiting.get(mv.cell);
+      if (wl) wl.push({ ...mv, exitOnly: false });
+      else waiting.set(mv.cell, [{ ...mv, exitOnly: false }]);
+    }
+    this.ringMoves = [];
     for (let r = 0; r < requests.length; r++) {
       const req = requests[r];
       const i = req.idx;
@@ -597,7 +801,12 @@ export class TrafficPlanner {
       const sig = this.isRb(req.cell) ? -1 : world.signalAxis(req.cell);
       if (sig >= 0 && sig !== (req.inDir & 1)) why = 1;
       const room = this.exitRoom(i, req, moves);
+      const roomShort = this.roomShort;
+      const roomLeader = this.roomQueued < 0 ? this.roomLeader : -1;
+      const roomHead = this.roomLeader >= 0 ? this.headOf(this.roomLeader) : -1;
       let member: RoundaboutMember | null = null;
+      /** Yalnızca daha uzun bekleyenin ayırdığı yer yüzünden mi duruyor? */
+      let reserved = false;
       if (why === 0) {
         for (let m = 0; m < moves.length && why === 0; m++) {
           const mv = moves[m];
@@ -631,8 +840,10 @@ export class TrafficPlanner {
             if (wl) {
               for (let q = 0; q < wl.length; q++) {
                 const o = wl[q];
+                if (o.head === i) continue; // çıkışını kapatan benim: ben çıkmadan ona yer açılmaz
                 if (o.exitOnly ? o.outDir === mv.outDir && o.inDir !== mv.inDir : !this.compatible(mv.cell, mv, o)) {
                   why = 2;
+                  reserved = true;
                   break;
                 }
               }
@@ -640,7 +851,12 @@ export class TrafficPlanner {
           }
         }
       }
+      let closing = false;
       if (why === 0 && !room) why = 3;
+      else if (why === 0 && this.closesRing(i, moves)) {
+        why = 3;
+        closing = true;
+      } else if (why === 1 && room && req.wait >= RED_YIELD_WAIT) closing = this.closesRing(i, moves);
       if (why === 0) {
         granted[i] = 1;
         for (let m = 0; m < moves.length; m++) {
@@ -650,14 +866,27 @@ export class TrafficPlanner {
         if (member) this.addMember(req.cell, member);
       } else {
         blocked[i] = why;
-        if (!room && req.wait >= TRAFFIC_DETOUR_WAIT) {
+        if ((!room || closing) && req.wait >= TRAFFIC_DETOUR_WAIT) {
           for (let d = 0; d < 4; d++) if (d !== req.outDir && this.laneHasRoom(req.cell, d, a)) roomDirs[i] |= 1 << d;
         }
+        if ((!room || reserved) && req.wait >= TRAFFIC_ROTATE_WAIT && roomLeader >= 0) {
+          full.push({ req, moves: moves.slice(), leader: roomLeader, short: roomShort, free: free[i] });
+        }
         free[i] = Math.min(free[i], req.stopFree);
-        if (why >= 2 && req.wait >= TRAFFIC_YIELD_WAIT) {
-          for (let m = 0; m < moves.length; m++) {
+        // Halka yüzünden uzun bekleyen için halkadaki şeritlere aralıklı olarak yeni giriş durur → şeritler boşalır
+        if (closing && req.wait >= RING_CLEAR_WAIT && req.wait % (2 * RING_CLEAR_WAIT) < RING_CLEAR_WAIT) {
+          for (const o of this.ringLanes) {
+            const wl = waiting.get(o.cell);
+            if (wl) wl.push({ ...o, exitOnly: true });
+            else waiting.set(o.cell, [{ ...o, exitOnly: true }]);
+          }
+        }
+        if ((why >= 2 || req.wait >= RED_YIELD_WAIT) && req.wait >= TRAFFIC_YIELD_WAIT) {
+          // Çıkışı doluysa yalnızca o çıkışı ayırır; başkasının ayırdığı yeri bekleyen ayrıca yer ayırmaz.
+          // Aksi halde ayrılan yerler, çıkışı boşaltacak araçları da durdururdu.
+          for (let m = room ? 0 : moves.length - 1; m < moves.length && !(room && (reserved || closing)); m++) {
             const mv = moves[m];
-            const o = { idx: i, inDir: mv.inDir, outDir: mv.outDir, outSlot: mv.outSlot, exitOnly: !room };
+            const o = { idx: i, inDir: mv.inDir, outDir: mv.outDir, outSlot: mv.outSlot, exitOnly: !room, head: roomHead };
             const wl = waiting.get(mv.cell);
             if (wl) wl.push(o);
             else waiting.set(mv.cell, [o]);
@@ -665,6 +894,8 @@ export class TrafficPlanner {
         }
       }
     }
+
+    if (full.length > 1) this.rotate(full, out);
 
     // 6) Dönel kavşak halkası: önündeki (dönüş yönünde) araçla ve çıkıştaki kuyrukla aralık
     for (const [cell, list] of members) {
@@ -722,7 +953,7 @@ export const TRAFFIC_MAX_CHAIN = 48;
 
 /**
  * `path[idx] → path[idx+1]` kenarındaki aracın sonraki kenar yönlerini yazar: bitişik kavşak zincirinin
- * sonuna ve ardındaki kuyruk yerini görecek üç kenara kadar.
+ * sonuna ve ardındaki kuyruk yerine, kısa şeritte bir sonraki kavşağın ötesine kadar.
  */
 export function fillTrafficAhead(
   world: TrafficPlanWorld,
@@ -732,14 +963,23 @@ export function fillTrafficAhead(
 ): void {
   out.length = 0;
   const w = world.width ?? NO_WORLD_WIDTH;
-  let extra = 3;
-  for (let k = idx + 1; k + 1 < path.length && extra > 0 && out.length < TRAFFIC_MAX_CHAIN; k++) {
+  let runs = 0;
+  let open = 0;
+  let inRun = false;
+  for (let k = idx + 1; k + 1 < path.length && out.length < TRAFFIC_MAX_CHAIN; k++) {
     const a = path[k];
     const b = path[k + 1];
     const d = trafficDirOf(b.x - a.x, b.y - a.y);
     if (d < 0) return;
     out.push(d);
-    if (!world.isJunction(a.y * w + a.x)) extra--;
+    if (world.isJunction(a.y * w + a.x)) {
+      if (!inRun) runs++;
+      inRun = true;
+      open = 0;
+    } else {
+      inRun = false;
+      if (++open >= (runs >= 2 ? 3 : 5)) return;
+    }
   }
 }
 
@@ -821,7 +1061,7 @@ export function trafficSpawnClear(world: TrafficPlanWorld, agents: Iterable<Traf
  * sayılır (kenara çeker); arkasındaki kavşağı kapatmaz. `still`: aracın kesintisiz durduğu süre (sn).
  */
 export function trafficArrived(a: Pick<TrafficPlanAgent, 't' | 'endT'>, still: number): boolean {
-  return a.t >= a.endT || (a.endT < 1 && a.t >= 0.35 && still > 0.8);
+  return a.t >= a.endT || (a.endT < 1 && a.t >= 0.15 && still > 0.8);
 }
 
 /**
@@ -906,10 +1146,10 @@ export function trafficArcPoint(
   const m = 1 - u;
   if (((outDir - inDir) & 3) === 2) {
     // U dönüşü: kübik Bezier ile yolun sonunda geniş ilmek
-    const p1x = cx + idx * R * 0.7 + rix;
-    const p1y = cy + idy * R * 0.7 + riy;
-    const p2x = cx + idx * R * 0.7 + rox;
-    const p2y = cy + idy * R * 0.7 + roy;
+    const p1x = cx + idx * R * 0.5 + rix;
+    const p1y = cy + idy * R * 0.5 + riy;
+    const p2x = cx + idx * R * 0.5 + rox;
+    const p2y = cy + idy * R * 0.5 + roy;
     const b0 = m * m * m;
     const b1 = 3 * m * m * u;
     const b2 = 3 * m * u * u;

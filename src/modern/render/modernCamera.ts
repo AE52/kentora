@@ -430,12 +430,22 @@ export class ModernCamera {
     this.transformVersion++;
   }
 
+  /** İki parmaklı hareketin başındaki ölçek; sınırda kırpılmadan izlenir. */
+  private pinchZoom = 0;
+
+  beginPinch(): void {
+    this.pinchZoom = this.getZoom();
+  }
+
   /** İki parmak: `from` altındaki dünya noktası `to` altında kalır, ölçek `scale` ile çarpılır. */
   pinchBy(fromX: number, fromY: number, toX: number, toY: number, scale: number): void {
     this.beginDirectMove();
     const r = this.getCanvasRect();
     const cur = Math.max(0.0001, this.world.scale.x);
-    const next = Math.max(this.minZoom, Math.min(this.maxZoom, cur * scale));
+    // Parmaklar olaylarda sırayla ilerler: aralık bir açılıp bir kapanır. Kırpılmış ölçekle çarpılsaydı en uzak ya da
+    // en yakın sınırda iki parmakla kaydırmak haritayı yakınlaştırır/uzaklaştırırdı.
+    this.pinchZoom = (this.pinchZoom || cur) * scale;
+    const next = Math.max(this.minZoom, Math.min(this.maxZoom, this.pinchZoom));
     const wx = (fromX - r.left - this.world.x) / cur;
     const wy = (fromY - r.top - this.world.y) / cur;
     this.world.scale.set(next);

@@ -15,6 +15,7 @@ import {
   isElevatedRoadCode,
 } from '../sim/roadElevation';
 import type { ModernGrid } from '../sim/types';
+import type { ParapetSpan } from './parapetEnds';
 import { deckField } from './deckProfile';
 import { terrainField } from './modernTerrain';
 
@@ -112,18 +113,18 @@ export function drawBridgeTrussEdge(
   axis: number,
   side: -1 | 1,
   half: number,
-  lift0: number,
-  lift1: number,
+  span: ParapetSpan,
   sunlit: boolean,
 ): void {
   const off = 0.5 + side * half;
   // Kenar çizgisi uç noktaları (grid koordinatları)
-  const ax = axis === AXIS_EW ? x : x + off;
-  const ay = axis === AXIS_EW ? y + off : y;
-  const bx = axis === AXIS_EW ? x + 1 : x + off;
-  const by = axis === AXIS_EW ? y + off : y + 1;
+  const ax = axis === AXIS_EW ? x + span.t0 : x + off;
+  const ay = axis === AXIS_EW ? y + off : y + span.t0;
+  const bx = axis === AXIS_EW ? x + span.t1 : x + off;
+  const by = axis === AXIS_EW ? y + off : y + span.t1;
+  const { lift0, lift1 } = span;
   const trussH = 9;
-  const segs = 3;
+  const segs = Math.max(1, Math.round((span.t1 - span.t0) * 3));
   const top: number[] = [];
   const bot: number[] = [];
   for (let i = 0; i <= segs; i++) {

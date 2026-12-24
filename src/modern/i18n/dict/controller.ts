@@ -12,6 +12,10 @@ export const CONTROLLER_STRINGS = defineStrings({
   'ctrl.editor.fallbackMapName': ['Özel Harita', 'Custom Map'],
   'ctrl.editor.customName': ['{city} (Özel)', '{city} (Custom)'],
   'ctrl.editor.saved': ['"{name}" özel haritası kaydedildi!', 'Custom map "{name}" saved!'],
+  'ctrl.editor.saveFailed': [
+    '"{name}" kaydedilemedi: tarayıcıda yer kalmamış olabilir. Kurulum ekranından eski bir haritayı silip yeniden deneyin.',
+    '"{name}" couldn\'t be saved: the browser may be out of space. Delete an old map on the setup screen and try again.',
+  ],
   'ctrl.save.loadFailed': ['Kayıtlı şehir okunamadı.', 'The saved city could not be read.'],
   'ctrl.save.loaded': ['{city} kaydı yüklendi.', '{city} loaded.'],
 

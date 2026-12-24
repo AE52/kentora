@@ -65,7 +65,7 @@ export interface IModernRenderer {
   update(dtSec: number): void;
   getFps(): number;
   /** Dokunmatik gezinme için kamera erişimi. */
-  readonly touchCamera: Pick<ModernCamera, 'panBy' | 'pinchBy' | 'fling'>;
+  readonly touchCamera: Pick<ModernCamera, 'panBy' | 'beginPinch' | 'pinchBy' | 'fling'>;
   /** Grafik kalitesi profili (yalnız çizim). */
   setQuality(profile: QualityProfile): void;
   /** Sim gününün geçen kesri (0..1): olay ekiplerinin akıcı hareketi için. */
