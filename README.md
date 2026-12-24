@@ -8,7 +8,7 @@
 
 | Night | Bridges and viaducts |
 |---|---|
-| ![A Kentora city at night](docs/city-night.png) | ![Viaducts with bus and tram lines](docs/viaduct.png) |
+| ![A Kentora city at night](docs/city-night.png) | ![A police car and taxis on a coastal viaduct](docs/viaduct.png) |
 
 Kentora is an original single-player city builder. Draw roads, zone districts, connect power, water and
 sewage, then keep the city running as it grows.
