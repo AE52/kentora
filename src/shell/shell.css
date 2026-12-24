@@ -145,6 +145,8 @@ button:disabled { opacity: 0.45; cursor: default; }
   color: #d9f7ec;
 }
 
+.kt-btn-sub { display: block; margin-top: 2px; font-size: 12.5px; font-weight: 600; opacity: 0.8; overflow-wrap: anywhere; }
+
 .kt-error {
   margin: 0 0 12px;
   padding: 8px 10px;
@@ -168,4 +170,9 @@ button:disabled { opacity: 0.45; cursor: default; }
 @media (max-height: 560px) {
   .kt-skyline { display: none; }
   .kt-card { margin-bottom: 0; }
+}
+
+@media (max-width: 900px), (hover: none) and (pointer: coarse) {
+  .kt-lang-btn { min-width: 40px; min-height: 40px; }
+  .kt-card { padding-top: 62px; }
 }

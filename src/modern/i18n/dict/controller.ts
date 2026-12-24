@@ -12,10 +12,8 @@ export const CONTROLLER_STRINGS = defineStrings({
   'ctrl.editor.fallbackMapName': ['Özel Harita', 'Custom Map'],
   'ctrl.editor.customName': ['{city} (Özel)', '{city} (Custom)'],
   'ctrl.editor.saved': ['"{name}" özel haritası kaydedildi!', 'Custom map "{name}" saved!'],
-  'ctrl.save.loadFailed': ['Kayıtlı modern şehir okunamadı.', 'The saved city could not be read.'],
+  'ctrl.save.loadFailed': ['Kayıtlı şehir okunamadı.', 'The saved city could not be read.'],
   'ctrl.save.loaded': ['{city} kaydı yüklendi.', '{city} loaded.'],
-  'ctrl.save.ok': ['Şehir kaydedildi.', 'City saved (Kentora).'],
-  'ctrl.save.failed': ['Şehir kaydedilemedi (depolama erişimi kapalı).', 'The city could not be saved (storage access is blocked).'],
 
   // --- Hava, fotoğraf, afet, araç takibi, geri al ---
   'ctrl.weather.failed': ['Hava durumu güncellenemedi.', 'Could not update the weather.'],
@@ -33,6 +31,8 @@ export const CONTROLLER_STRINGS = defineStrings({
   ],
   'ctrl.undo.done': ['Son işlem geri alındı.', 'Last action undone.'],
   'ctrl.undo.nothing': ['Geri alınacak işlem bulunmuyor.', 'Nothing to undo.'],
+  'ctrl.redo.done': ['İşlem yinelendi.', 'Action redone.'],
+  'ctrl.redo.nothing': ['Yinelenecek işlem bulunmuyor.', 'Nothing to redo.'],
 
   // --- Krediler ---
   'ctrl.loan.taken': ['Belediye kredisi hesaba aktarıldı.', 'Municipal loan deposited.'],

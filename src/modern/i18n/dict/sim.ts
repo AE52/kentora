@@ -48,6 +48,15 @@ export const SIM_STRINGS = defineStrings({
 
   // ── Eylem gerekçeleri (ModernActionResult.reason / reasonMsg) ──
   'sim.err.undoEmpty': ['Geri alınacak işlem bulunmuyor.', 'Nothing to undo.'],
+  'sim.err.redoEmpty': ['Yinelenecek işlem bulunmuyor.', 'Nothing to redo.'],
+  'sim.err.redoBuilding': [
+    'Bu arada oraya bina yapıldı; işlem yinelenemiyor.',
+    "A building has gone up there since, so this can't be redone.",
+  ],
+  'sim.err.redoChanged': [
+    'Şehir bu arada değişti; işlem yinelenemiyor.',
+    "The city has changed since, so this can't be redone.",
+  ],
   'sim.err.needPop': ['{name} için {pop} nüfus ({ms}) gereklidir.', '{name} requires a population of {pop} ({ms}).'],
   'sim.err.noMoney.have': [
     'Yeterli bütçe yok (Gerekli: {cost} ₵, Mevcut: {money} ₵).',

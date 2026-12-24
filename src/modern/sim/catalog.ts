@@ -1476,7 +1476,7 @@ export const BUILDING_CATALOG: Record<string, ModernBuildingDef> = {
     id: 'taxi_depot',
     spriteKey: 'modern_taxi_depot',
     name: 'Taksi Durağı',
-    description: 'Esnek şehir içi ulaşım desteğiyle ticaret ve ofis erişilebilirliğini artırır.',
+    description: '10 taksilik filo: toplu taşımanın zayıf olduğu mahallelerde yolcu taşır, ücret geliri getirir, özel araç trafiğini biraz azaltır.',
     category: 'transit',
     zone: 'none',
     level: 1,

@@ -64,6 +64,19 @@ import {
   recomputeWaterNetwork,
 } from './networks';
 import {
+  clearStaleIncidentAlerts,
+  emergencyHappinessPenalty,
+  forceIncident,
+  hydrateEmergencyState,
+  rollEmergencyMonth,
+  ruinCellSet,
+  stepEmergencies,
+  type EmergencyHost,
+  type IncidentKind,
+} from './emergencies';
+import { closeTaxiMonth, hydrateTaxi, stepTaxi } from './taxi';
+import { dirtyWaterPenalty, sickShare, stepWaterQuality, WATER_DIRTY } from './waterQuality';
+import {
   computeTransitRoute,
   defaultVehicleCount,
   isRailTrackCell,
@@ -89,6 +102,17 @@ import {
   type RoadPlanCell,
   type RoadPlanOptions,
 } from './roadElevation';
+import { fellForestAt, fellForestInRect, roadHidesTrees, timberSupply } from './forestClear';
+import {
+  applyRedo,
+  captureRedo,
+  checkRedo,
+  type ModernRedoEntry,
+  type ModernUndoCellDiff,
+  type ModernUndoEntry,
+} from './undoRedo';
+import { readGoals, stepGoals, type ModernGoal } from './goals';
+import { readTutorial } from '../tutorial/tutorial';
 import {
   ROAD_CODE_TO_TYPE,
   ROAD_TYPE_TO_CODE,
@@ -306,31 +330,6 @@ const DISASTER_META: Record<
   },
 };
 
-interface ModernUndoCellDiff {
-  idx: number;
-  road?: number;
-  roadDir?: number;
-  roadElev?: number;
-  roadX?: number;
-  roadXMeta?: number;
-  zone?: number;
-  pipe?: number;
-  powerLine?: number;
-  terrain?: number;
-  height?: number;
-}
-
-interface ModernUndoEntry {
-  kind: 'road' | 'zone' | 'pipe' | 'power' | 'terraform';
-  cost: number;
-  cells: ModernUndoCellDiff[];
-  /** Sürekli arazi fırçası darbesi: aynı darbedeki uygulamalar tek geri alma adımında birleşir. */
-  strokeId?: number;
-  createdCurveId?: number;
-  createdBuildingIds?: number[];
-  removedBuildings?: ModernBuilding[];
-}
-
 export function seasonFromMonth(m: number): ModernSeason {
   if (m >= 3 && m <= 5) return 'spring';
   if (m >= 6 && m <= 8) return 'summer';
@@ -411,6 +410,8 @@ export function saveCustomMap(input: ModernCustomMapInput): ModernCustomMapData 
       road: uint8ToBase64(g.road),
       roadDir: uint8ToBase64(g.roadDir),
       roadElev: uint8ToBase64(g.roadElev),
+      roadX: uint8ToBase64(g.roadX),
+      roadXMeta: uint8ToBase64(g.roadXMeta),
       externals: input.externals,
       curves: input.curves,
     };
@@ -533,6 +534,7 @@ export class ModernGame {
   private networksDirty = false;
   private fieldsDirty = false;
   private undoStack: ModernUndoEntry[] = [];
+  private redoStack: ModernRedoEntry[] = [];
   private readonly strokeUndoCells = new Map<number, Set<number>>();
 
   private constructor(state: ModernCityState) {
@@ -579,6 +581,8 @@ export class ModernGame {
           road: customMap.road ? base64ToUint8(customMap.road, len) : undefined,
           roadDir: customMap.roadDir ? base64ToUint8(customMap.roadDir, len) : undefined,
           roadElev: customMap.roadElev ? base64ToUint8(customMap.roadElev, len) : undefined,
+          roadX: customMap.roadX ? base64ToUint8(customMap.roadX, len) : undefined,
+          roadXMeta: customMap.roadXMeta ? base64ToUint8(customMap.roadXMeta, len) : undefined,
           externals: customMap.externals,
           curves: customMap.curves,
         },
@@ -729,6 +733,8 @@ export class ModernGame {
       road: uint8ToBase64(g.road),
       roadDir: uint8ToBase64(g.roadDir),
       roadElev: uint8ToBase64(g.roadElev),
+      roadX: uint8ToBase64(g.roadX),
+      roadXMeta: uint8ToBase64(g.roadXMeta),
       externals: {
         highwayEntry: this.state.externals.highwayEntry.map((p) => ({ ...p })),
         railEntry: this.state.externals.railEntry.map((p) => ({ ...p })),
@@ -744,6 +750,7 @@ export class ModernGame {
   }
 
   private pushUndoEntry(entry: ModernUndoEntry): void {
+    this.redoStack.length = 0;
     this.undoStack.push(entry);
     if (this.undoStack.length > MAX_UNDO_HISTORY) {
       this.undoStack.shift();
@@ -758,12 +765,56 @@ export class ModernGame {
     return this.undoStack.length;
   }
 
+  canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  /** Son geri alınan işlemi yineler (bkz. undoRedo.ts). Şehir arada değiştiyse gerekçeyle reddeder. */
+  redoLastAction(): ModernActionResult {
+    const redo = this.redoStack[this.redoStack.length - 1];
+    if (!redo) return fail('sim.err.redoEmpty');
+    const conflict = checkRedo(this.state, redo);
+    if (conflict === 'money') {
+      return fail('sim.err.noMoney.have', { cost: redo.spend, money: this.state.money }, redo.spend);
+    }
+    if (conflict) {
+      // Sonraki yinelemeler de bu işlemin üstüne kurulu: hepsi geçersiz
+      this.redoStack.length = 0;
+      return fail(conflict === 'building' ? 'sim.err.redoBuilding' : 'sim.err.redoChanged');
+    }
+    this.redoStack.pop();
+    this.undoStack.push(applyRedo(this.state, redo, (id) => this.removeBuildingById(id)));
+    this.strokeUndoCells.clear();
+    this.refreshAfterHistoryStep();
+    return { ok: true, cost: redo.spend, count: redo.after.length };
+  }
+
+  private refreshAfterHistoryStep(): void {
+    clearStaleIncidentAlerts(this.state);
+    this.rebuildZonedCellCache();
+    recomputeAllNetworks(this.state);
+    // Alanlar (eğitim oranı vb.) nüfusu okur: önce nüfus güncellenmeli ki sonuç yalnız şehrin hâline bağlı olsun
+    this.recomputeAggregateStats();
+    recomputeCityFields(this.state);
+    this.state.rngState = this.rng.state;
+  }
+
+  /** Yarıda bırakılan arazi fırçası darbesini geri alır; vazgeçilmiş işlem yinelemeye girmez. */
+  cancelLastStroke(strokeId: number): boolean {
+    const last = this.undoStack[this.undoStack.length - 1];
+    if (last === undefined || last.kind !== 'terraform' || last.strokeId !== strokeId) return false;
+    this.undoLastAction();
+    this.redoStack.pop();
+    return true;
+  }
+
   undoLastAction(): ModernActionResult {
     const entry = this.undoStack.pop();
     if (!entry) {
       return fail('sim.err.undoEmpty');
     }
 
+    const finishRedo = captureRedo(this.state, entry);
     const { grid } = this.state;
     for (let i = 0; i < entry.cells.length; i++) {
       const c = entry.cells[i];
@@ -775,6 +826,8 @@ export class ModernGame {
       if (c.zone !== undefined) grid.zone[c.idx] = c.zone;
       if (c.pipe !== undefined) grid.pipe[c.idx] = c.pipe;
       if (c.powerLine !== undefined) grid.powerLine[c.idx] = c.powerLine;
+      // Bu arada üstüne bina yapıldıysa zemini binanın altından çekme
+      if (grid.occ[c.idx] >= 0) continue;
       if (c.terrain !== undefined) grid.terrain[c.idx] = c.terrain;
       if (c.height !== undefined) grid.height[c.idx] = c.height;
     }
@@ -837,11 +890,8 @@ export class ModernGame {
       }
     }
 
-    this.rebuildZonedCellCache();
-    recomputeAllNetworks(this.state);
-    recomputeCityFields(this.state);
-    this.recomputeAggregateStats();
-    this.state.rngState = this.rng.state;
+    this.redoStack.push(finishRedo());
+    this.refreshAfterHistoryStep();
     return { ok: true, cost: -entry.cost, count: entry.cells.length };
   }
 
@@ -889,14 +939,18 @@ export class ModernGame {
   }
 
   /** Şehir akışına gönderi ekler: `text` Türkçe saklanır, `msg` arayüzde etkin dile çevrilir. */
-  private pushCitizenPost(key: string, params: TParams | undefined, mood: ModernMood, throttleKey?: string): void {
+  private pushCitizenPost(key: string, params: TParams | undefined, mood: ModernMood, throttleKey?: string, authorSeed?: number): void {
     const dayNum = this.state.tick;
     if (throttleKey) {
       const prev = this.state.lastAlertFeedDay[throttleKey];
       if (prev !== undefined && dayNum - prev < 30) return;
       this.state.lastAlertFeedDay[throttleKey] = dayNum;
     }
-    const profile = CITIZEN_AUTHORS[this.rng.int(0, CITIZEN_AUTHORS.length - 1)];
+    // `authorSeed` verilirse ana rng akışı ilerlemez (olay sistemleri şehir gelişimini kaydırmasın)
+    const profile =
+      CITIZEN_AUTHORS[
+        authorSeed !== undefined ? authorSeed % CITIZEN_AUTHORS.length : this.rng.int(0, CITIZEN_AUTHORS.length - 1)
+      ];
     this.state.citizenFeed.unshift({
       id: this.state.nextFeedId++,
       date: { ...this.state.date },
@@ -1117,6 +1171,12 @@ export class ModernGame {
         grid.zone[idx] = 0;
       }
     }
+    // Yol yüzeyindeki ağaçlar kesilir (tünel üstündekiler kalır); geri alma araziyi de geri yükler
+    for (let i = 0; i < undoCells.length; i++) {
+      if (!roadHidesTrees(grid, undoCells[i].idx)) continue;
+      const felled = fellForestAt(grid, undoCells[i].idx);
+      if (felled !== undefined) undoCells[i].terrain = felled;
+    }
 
     const points: ModernCurvePoint[] =
       curve && curve.points.length >= 2
@@ -1144,6 +1204,8 @@ export class ModernGame {
     });
 
     this.rebuildZonedCellCache();
+    // Elektrik yol boyunca ilerler: yeni sokak bir sonraki periyodik hesabı beklemesin
+    recomputePowerNetwork(this.state);
     this.fieldsDirty = true;
     recomputeCityFields(this.state);
     this.state.rngState = this.rng.state;
@@ -1214,6 +1276,7 @@ export class ModernGame {
       return fail('sim.err.noMoney.roadUpgrade', { cost: totalCost }, totalCost);
     }
 
+    this.redoStack.length = 0;
     this.spend(totalCost);
     const upgradeSet = new Set(toUpgrade);
     for (let i = 0; i < toUpgrade.length; i++) {
@@ -1259,6 +1322,7 @@ export class ModernGame {
       return fail('sim.err.road.flipNeedsOneWay');
     }
 
+    this.redoStack.length = 0;
     for (let i = 0; i < this.state.curves.length; i++) {
       const c = this.state.curves[i];
       if (c.oneWayDir !== undefined && c.cells.some((idx) => seen.has(idx))) {
@@ -1393,6 +1457,7 @@ export class ModernGame {
         this.removeBuildingById(bid);
       }
       recomputeAllNetworks(this.state);
+      this.recomputeAggregateStats();
       recomputeCityFields(this.state);
     }
 
@@ -1422,6 +1487,8 @@ export class ModernGame {
     }
 
     this.rebuildZonedCellCache();
+    // İmarlı karolar elektriği komşusuna iletir
+    if (undoCells.length > 0) recomputePowerNetwork(this.state);
     this.state.rngState = this.rng.state;
     return { ok: true, cost: 0, count: painted || redevQueued };
   }
@@ -1549,6 +1616,7 @@ export class ModernGame {
     const check = this.canPlaceBuilding(defId, x, y);
     if (!check.ok) return check;
 
+    this.redoStack.length = 0;
     const def = BUILDING_CATALOG[defId];
     this.spend(check.cost);
 
@@ -1583,6 +1651,9 @@ export class ModernGame {
       upgradeProgress: 0,
       abandonDays: 0,
       ...(def.spriteOverride ? { spriteOverride: def.spriteOverride } : {}),
+      // Sonradan eklenirse nesne biçimleri ayrışır ve günlük bina döngüleri yavaşlar (kayda girmezler)
+      waterPol: undefined,
+      fireDamage: undefined,
     };
 
     const { grid } = this.state;
@@ -1607,6 +1678,7 @@ export class ModernGame {
         grid.powerLine[idx] = 0;
       }
     }
+    fellForestInRect(grid, x, y, def.w, def.h);
 
     this.state.buildings.push(building);
     this.rebuildZonedCellCache();
@@ -1736,6 +1808,8 @@ export class ModernGame {
         flipX: false,
         upgradeProgress: 0,
         abandonDays: 0,
+        waterPol: undefined,
+        fireDamage: undefined,
       };
       occ[idx] = id;
       this.state.buildings.push(pylon);
@@ -1749,6 +1823,7 @@ export class ModernGame {
     });
 
     recomputeAllNetworks(this.state);
+    recomputeCityFields(this.state);
     this.state.rngState = this.rng.state;
     return { ok: true, cost: totalCost, count: valid.length };
   }
@@ -2022,6 +2097,7 @@ export class ModernGame {
       return { ok: true, cost, count: plan.changes.length, units: plan.units };
     }
 
+    this.redoStack.length = 0;
     this.spend(cost);
     const last = this.undoStack.length > 0 ? this.undoStack[this.undoStack.length - 1] : null;
     const merge =
@@ -2138,6 +2214,7 @@ export class ModernGame {
       return fail('sim.err.bulldoze.nothing');
     }
 
+    this.redoStack.length = 0;
     const totalCost = items * BULLDOZE_COST_PER_ITEM;
     if (!this.state.options.unlimitedMoney) {
       this.state.money = Math.max(0, Math.round(this.state.money - totalCost));
@@ -2312,6 +2389,7 @@ export class ModernGame {
       return fail('sim.err.noMoney.transitLine', { cost: cost }, cost);
     }
 
+    this.redoStack.length = 0;
     this.spend(cost);
     const id = this.state.nextTransitLineId++;
     const vehicleCount = defaultVehicleCount(kind, cleanStops.length, route.length);
@@ -2338,6 +2416,7 @@ export class ModernGame {
       for (let i = 0; i < route.path.length; i++) {
         const idx = route.path[i].y * w + route.path[i].x;
         if (occ[idx] < 0) zone[idx] = 0;
+        fellForestAt(this.state.grid, idx);
       }
     }
 
@@ -2378,6 +2457,7 @@ export class ModernGame {
     if (idx === -1) {
       return fail('sim.err.transit.deleteNotFound');
     }
+    this.redoStack.length = 0;
     this.state.transitLines.splice(idx, 1);
     recomputeCityFields(this.state);
     return { ok: true, cost: 0 };
@@ -2403,6 +2483,7 @@ export class ModernGame {
       return fail('sim.err.noMoney.roundabout', { cost: cost }, cost);
     }
 
+    this.redoStack.length = 0;
     if (cost > 0) this.spend(cost);
     const laneMode =
       cfg.laneMode === 'balanced' ||
@@ -2483,6 +2564,7 @@ export class ModernGame {
       return fail('sim.err.district.noCells');
     }
 
+    this.redoStack.length = 0;
     this.recomputeDistrictStats();
     this.syncBuildingSpecializations();
     recomputeAllNetworks(this.state);
@@ -2590,6 +2672,7 @@ export class ModernGame {
     for (let i = 0; i < district.length; i++) {
       if (district[i] === districtId) district[i] = 0;
     }
+    this.redoStack.length = 0;
     this.recomputeDistrictStats();
     this.syncBuildingSpecializations();
     recomputeAllNetworks(this.state);
@@ -2859,6 +2942,7 @@ export class ModernGame {
       return fail('sim.err.noMoney.tile', { cost: cost }, cost);
     }
 
+    this.redoStack.length = 0;
     this.spend(cost);
     unlockedTiles[tidx] = 1;
     this.state.unlockedTiles[tidx] = true;
@@ -2884,6 +2968,13 @@ export class ModernGame {
 
   // --- Simülasyon Döngüsü ---
 
+  /** Bu oturumda biten, henüz oyuncuya bildirilmemiş hedefler. */
+  private finishedGoals: ModernGoal[] = [];
+
+  takeFinishedGoals(): ModernGoal[] {
+    return this.finishedGoals.splice(0);
+  }
+
   stepDay(): void {
     const s = this.state;
     s.tick++;
@@ -2903,6 +2994,11 @@ export class ModernGame {
 
     // 0. Mevsim, dinamik hava durumu ve aktif afet güncellemesi
     this.updateWeatherAndDisasters();
+
+    // 0b. Yangın ve suç olayları (ekip sevki, hasar, yayılma)
+    const events = stepEmergencies(s, this.emergencyHost);
+    if (events.networks) this.networksDirty = true;
+    if (events.fields) this.fieldsDirty = true;
 
     // 1. Yeni imar binası doğuşu (talebe göre günde en fazla 3 inşaat)
     this.trySpawnZonedBuildings();
@@ -2926,6 +3022,10 @@ export class ModernGame {
       this.fieldsDirty = false;
     }
 
+    // 3b. Su kirliliği: 10 günde bir yayılma, pompa girişi ve musluk suyu
+    stepWaterQuality(s, this.waterHost);
+    stepTaxi(s);
+
     // 4. Özet istatistikler, günlük eğitim mezuniyeti & RCI+O talebi
     this.recomputeAggregateStats();
     this.updateEducationDaily();
@@ -2937,8 +3037,32 @@ export class ModernGame {
     if (newMonth) {
       this.processMonthlyEconomy();
     }
+    this.finishedGoals.push(...stepGoals(s, newMonth));
 
     s.rngState = this.rng.state;
+  }
+
+  private readonly emergencyHost: EmergencyHost = {
+    removeBuilding: (id) => {
+      this.removeBuildingById(id);
+    },
+    post: (key, params, mood, throttleKey) => {
+      const p: TParams = {};
+      if (params.bld) p.bld = catRef('bld', params.bld);
+      if (params.crime !== undefined) p.crime = ref(`sim.em.crime.${params.crime}`);
+      this.pushCitizenPost(key, p, mood, throttleKey, this.state.tick);
+    },
+  };
+
+  private readonly waterHost = {
+    post: (key: string, params: { pct: number }, mood: ModernMood, throttleKey: string): void => {
+      this.pushCitizenPost(key, params, mood, throttleKey, this.state.tick);
+    },
+  };
+
+  /** Seçilen binada hemen yangın/suç olayı başlatır (deneme ve testler için). */
+  startIncident(kind: IncidentKind, buildingId: number): boolean {
+    return forceIncident(this.state, kind, buildingId, this.emergencyHost) !== null;
   }
 
   stepDays(days: number): void {
@@ -2993,6 +3117,7 @@ export class ModernGame {
     // Kanalizasyon bina kurulmasının ön şartı değildir: elektrik + su yeterlidir.
     // Kanalizasyonsuz binalar mutsuzluk ve uyarı alır, 1. seviyeden yukarı çıkamaz.
     const { w, h, zone, occ, powered, watered, road, terrain } = grid;
+    const ruins = ruinCellSet(this.state);
 
     // En fazla 3 bina/gün doğuşu — hızlı ve canlı şehir büyümesi
     const maxSpawns = 3;
@@ -3032,7 +3157,8 @@ export class ModernGame {
               road[ci] > 0 ||
               terrain[ci] === TERRAIN_WATER ||
               powered[ci] === 0 ||
-              watered[ci] === 0
+              watered[ci] === 0 ||
+              (ruins !== null && ruins.has(ci))
             ) {
               fits = false;
               break;
@@ -3096,6 +3222,8 @@ export class ModernGame {
         abandonDays: 0,
         ...(spawnSpec ? { specialization: spawnSpec } : {}),
         ...(spawnSprite ? { spriteOverride: spawnSprite } : {}),
+        waterPol: undefined,
+        fireDamage: undefined,
       };
 
       for (let dy = 0; dy < bh; dy++) {
@@ -3104,6 +3232,7 @@ export class ModernGame {
           occ[row + x + dx] = id;
         }
       }
+      fellForestInRect(grid, x, y, bw, bh);
 
       this.state.buildings.push(newB);
       spawned++;
@@ -3194,7 +3323,9 @@ export class ModernGame {
       const pol = Math.min(100, pollution[idx]);
       const noi = Math.min(100, noise[idx]);
       const lv = landValue[idx];
-      const svcAvg = (healthCov[idx] + fireCov[idx] + policeCov[idx] + eduCov[idx]) * 0.25;
+      // Kirli musluk suyu hastalık yapar: sağlık hizmetinin etkisi ve dolabilen konut azalır
+      const sick = b.watered ? sickShare(b.waterPol ?? 0) : 0;
+      const svcAvg = (healthCov[idx] * (1 - sick * 2) + fireCov[idx] + policeCov[idx] + eduCov[idx]) * 0.25;
       const taxKey = ZONE_CATALOG[b.zone].taxKey;
       const tax = zoneTaxes?.[b.zone] ?? taxRates[taxKey];
       const dMask = hasPolicies ? getBuildingDistrictMask(s, b, districtMasks) : 0;
@@ -3256,6 +3387,7 @@ export class ModernGame {
       setAlert(b, 'high_pollution', isResidential && pol >= 55);
       setAlert(b, 'high_noise', isResidential && noi >= 72);
       setAlert(b, 'high_tax', tax >= 14);
+      setAlert(b, 'dirty_water', b.watered && (b.waterPol ?? 0) >= WATER_DIRTY);
 
       const gCov = getGarbageCoverageAt(idx);
       const localGarbageSevere =
@@ -3300,6 +3432,9 @@ export class ModernGame {
           targetHappy -= basePen * (1 - mitigation);
         }
       }
+
+      if (b.watered) targetHappy -= dirtyWaterPenalty(b);
+      targetHappy -= emergencyHappinessPenalty(s.emergencies, b);
 
       const clampedTarget = clamp(Math.round(targetHappy), 5, 100);
       b.happiness = Math.round(b.happiness + (clampedTarget - b.happiness) * 0.22);
@@ -3608,7 +3743,7 @@ export class ModernGame {
     const hasPolicies = buildDistrictPolicyMasks(s, districtMasks);
     const hasSpecs = buildDistrictSpecTable(s, scratchDailyDistrictSpecs);
     const buildingsPerDistrict = new Int32Array(256);
-    const { w, h, district, occ, terrain, fertile, oil, ore } = s.grid;
+    const { w, h, district, occ, fertile, oil, ore } = s.grid;
 
     // 1. Bina vergi gelirleri ve kamu bakım giderleri
     for (let i = 0; i < s.buildings.length; i++) {
@@ -3654,7 +3789,7 @@ export class ModernGame {
           if (specDef) {
             let mult = specDef.taxMult;
             if (specDef.id === 'agriculture' && fertile[cIdx] >= 80) mult += 0.13;
-            else if (specDef.id === 'forestry' && terrain[cIdx] === TERRAIN_FOREST) mult += 0.1;
+            else if (specDef.id === 'forestry') mult += 0.1 * timberSupply(s.grid, b);
             else if (specDef.id === 'oil' && oil[cIdx] >= 60) mult += 0.15;
             else if (specDef.id === 'ore' && ore[cIdx] >= 60) mult += 0.15;
             bTax *= mult;
@@ -3684,6 +3819,11 @@ export class ModernGame {
         if (hist.length > 12) hist.splice(0, hist.length - 12);
       }
     }
+
+    // 2b. Taksi: ücret geliri ve filo gideri (durağın bina bakımı 1. adımda düşüldü)
+    const taxi = closeTaxiMonth(s);
+    income += taxi.income;
+    expense += taxi.expense;
 
     // 3. Mahalle politika giderleri
     if (s.districts && s.districts.length > 0) {
@@ -3774,6 +3914,8 @@ export class ModernGame {
       s.financeHistory.shift();
     }
 
+    rollEmergencyMonth(s);
+
     // Mutlu büyüyen şehir için periyodik olumlu vatandaş paylaşımı
     if (s.pop >= 100 && s.happiness >= 75 && s.history.length % 4 === 0) {
       this.pushCitizenPost('sim.news.happyGrowth', { city: s.cityName }, 'happy', 'happy_growth');
@@ -3846,6 +3988,13 @@ export class ModernGame {
       weather: s.weather,
       activeDisaster: s.activeDisaster,
       utilityDeficits: s.utilityDeficits,
+      goals: s.goals,
+      tutorial: s.tutorial,
+      emergencies: s.emergencies,
+      taxi: s.taxi,
+      waterQuality: s.waterQuality
+        ? { ...s.waterQuality, pol: uint8ToBase64(s.waterQuality.pol) }
+        : undefined,
       grid: {
         w: g.w,
         h: g.h,
@@ -4077,6 +4226,14 @@ export class ModernGame {
       lastAlertFeedDay: data.lastAlertFeedDay ?? {},
       weather,
       activeDisaster: data.activeDisaster ?? null,
+      goals: readGoals(data.goals),
+      tutorial: readTutorial(data.tutorial),
+      emergencies: hydrateEmergencyState(data.emergencies),
+      taxi: hydrateTaxi(data.taxi),
+      waterQuality:
+        typeof data.waterQuality?.pol === 'string'
+          ? { ...data.waterQuality, pol: base64ToUint8(data.waterQuality.pol, len) }
+          : undefined,
       utilityDeficits: data.utilityDeficits ?? {
         power: (data.powerUseMW ?? 0) > (data.powerProdMW ?? 0) && (data.powerUseMW ?? 0) > 0,
         water: (data.waterUseM3 ?? 0) > (data.waterProdM3 ?? 0) && (data.waterUseM3 ?? 0) > 0,

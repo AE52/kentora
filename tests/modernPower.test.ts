@@ -231,3 +231,21 @@ describe('Kentora — öncelikli ve dönüşümlü elektrik kesintisi', () => {
     expect(seen.size).toBeGreaterThan(1);
   });
 });
+
+describe('yeni yol ve elektrik', () => {
+  it('elektrikli yola eklenen sokak beklemeden beslenir', () => {
+    const game = ModernGame.create('marmar_koyu', 21, { startMoney: 200_000 });
+    const { x: ax, y: ay } = game.state.externals.starterAnchor;
+    let spot: { x: number; y: number } | null = null;
+    for (let r = 1; r < 12 && !spot; r++) {
+      for (let y = ay - r; y <= ay + r && !spot; y++) {
+        for (let x = ax - r; x <= ax + r && !spot; x++) if (game.canPlaceBuilding('wind_turbine', x, y).ok) spot = { x, y };
+      }
+    }
+    expect(game.placeBuilding('wind_turbine', spot!.x, spot!.y).ok).toBe(true);
+    const cells = Array.from({ length: 14 }, (_, i) => ({ x: ax + 4, y: ay + i }));
+    expect(game.placeRoadCells(cells, 'road_2l').ok).toBe(true);
+    const end = (ay + 13) * game.state.grid.w + ax + 4;
+    expect(game.state.grid.powered[end + 3]).toBe(1);
+  });
+});

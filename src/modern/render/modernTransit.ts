@@ -2,9 +2,11 @@
 // ve araç hareket geometrisi. Ana renderer bu modüle yalnızca birkaç noktadan bağlanır.
 
 import { Container, Graphics } from 'pixi.js';
-import { AXIS_EW, AXIS_NS, roadLiftPxOnAxis } from '../sim/roadElevation';
+import { AXIS_EW, AXIS_NS } from '../sim/roadElevation';
 import type { ModernCityState, ModernGrid, ModernTransitKind, ModernTransitLine } from '../sim/types';
+import { deckField } from './deckProfile';
 import { terrainField } from './modernTerrain';
+import { roundaboutCells, routeRingAt, sampleRouteRing, type RouteRing } from './transitRoundabout';
 
 const HALF_W = 32;
 const HALF_H = 16;
@@ -59,6 +61,8 @@ export interface TransitRouteGeom {
   cells: Int32Array;
   /** Nokta başına, hareket ekseninde kullanılan yol katmanının tabliye yüksekliği (px). */
   lift: Float32Array;
+  /** Dönel kavşaktan geçen otobüs hattında nokta başına halka yolu. */
+  rings?: Array<RouteRing | null>;
 }
 
 export interface RouteSample {
@@ -91,7 +95,12 @@ function linePathCells(line: ModernTransitLine): { pts: Array<{ x: number; y: nu
   return { pts, stopIdx };
 }
 
-export function buildRouteGeom(line: ModernTransitLine, grid: ModernGrid | null, laneDist: number): TransitRouteGeom | null {
+export function buildRouteGeom(
+  line: ModernTransitLine,
+  grid: ModernGrid | null,
+  laneDist: number,
+  roundabouts?: ReadonlySet<number>,
+): TransitRouteGeom | null {
   const src = linePathCells(line);
   if (!src) return null;
   const { pts, stopIdx } = src;
@@ -118,7 +127,7 @@ export function buildRouteGeom(line: ModernTransitLine, grid: ModernGrid | null,
       const j = i < n - 1 ? i + 1 : i - 1;
       if (j < 0) continue;
       const axis = pts[j].x !== pts[i].x ? AXIS_EW : AXIS_NS;
-      lift[i] = roadLiftPxOnAxis(grid, cells[i], axis);
+      lift[i] = deckField.surfaceZOnAxis(grid, cells[i], axis) - terrainField.zAt(cxs[i], cys[i]);
     }
   }
   const closed = n > 2 && pts[0].x === pts[n - 1].x && pts[0].y === pts[n - 1].y;
@@ -163,14 +172,25 @@ export function buildRouteGeom(line: ModernTransitLine, grid: ModernGrid | null,
     xs[i] = cxs[i] + nx;
     ys[i] = cys[i] + ny;
   }
+  let rings: Array<RouteRing | null> | undefined;
+  if (line.kind === 'bus' && roundabouts && roundabouts.size > 0) {
+    const list = pts.map((_, i) => routeRingAt(pts, i, closed, cells[i], roundabouts, laneDist));
+    if (list.some((r) => r !== null)) rings = list;
+  }
   const cum = new Float32Array(n);
   for (let i = 1; i < n; i++) {
-    cum[i] = cum[i - 1] + Math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+    const ra = rings?.[i - 1];
+    const rb = rings?.[i];
+    const len =
+      ra || rb
+        ? (ra ? ra.path.length / 2 : 0.5) + (rb ? rb.path.length / 2 : 0.5)
+        : Math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+    cum[i] = cum[i - 1] + len;
   }
   const total = cum[n - 1];
   if (total < 0.05) return null;
   const stopDist = stopIdx.map((k) => cum[Math.max(0, Math.min(n - 1, k))]);
-  return { xs, ys, cxs, cys, cum, total, stopDist, cells, lift };
+  return { xs, ys, cxs, cys, cum, total, stopDist, cells, lift, rings };
 }
 
 export function sampleRoute(geom: TransitRouteGeom, dist: number, out: RouteSample): RouteSample {
@@ -186,7 +206,17 @@ export function sampleRoute(geom: TransitRouteGeom, dist: number, out: RouteSamp
     else hi = mid;
   }
   const segLen = Math.max(1e-6, cum[hi] - cum[lo]);
-  const t = Math.max(0, Math.min(1, (d - cum[lo]) / segLen));
+  let t = Math.max(0, Math.min(1, (d - cum[lo]) / segLen));
+  out.lo = lo;
+  out.hi = hi;
+  if (geom.rings && (geom.rings[lo] || geom.rings[hi])) {
+    const onRing = sampleRouteRing(geom.rings[lo], geom.rings[hi], d - cum[lo], segLen, out);
+    t = out.t;
+    if (onRing) {
+      out.lift = geom.lift[lo] * (1 - t) + geom.lift[hi] * t;
+      return out;
+    }
+  }
   out.gx = geom.xs[lo] + (geom.xs[hi] - geom.xs[lo]) * t;
   out.gy = geom.ys[lo] + (geom.ys[hi] - geom.ys[lo]) * t;
   out.dx = geom.cxs[hi] - geom.cxs[lo];
@@ -195,8 +225,6 @@ export function sampleRoute(geom: TransitRouteGeom, dist: number, out: RouteSamp
     out.dx = geom.xs[hi] - geom.xs[lo];
     out.dy = geom.ys[hi] - geom.ys[lo];
   }
-  out.lo = lo;
-  out.hi = hi;
   out.t = t;
   out.lift = geom.lift[lo] * (1 - t) + geom.lift[hi] * t;
   return out;
@@ -347,7 +375,7 @@ export class ModernTransitView {
   static lineSignature(state: ModernCityState): string {
     const lines = state.transitLines;
     if (!lines || lines.length === 0) return '';
-    let sig = '';
+    let sig = lines.some((l) => l.kind === 'bus') ? `${[...roundaboutCells(state)].join(',')}#` : '';
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
       sig += `${l.id}:${l.kind}:${l.color}:${l.vehicleCount}:${l.routeRev ?? 0}:${l.path?.length ?? 0}:${l.stops.length}:${l.broken ? 1 : 0}|`;
@@ -363,7 +391,7 @@ export class ModernTransitView {
     const hubs = state.transitTransfers?.hubCells ?? [];
     let hubSig = '';
     for (let i = 0; i < hubs.length; i++) hubSig += `${hubs[i].x},${hubs[i].y},${hubs[i].modes};`;
-    const staticSig = `${lineSig}#${hubSig}#${mode.showRoutes ? 1 : 0}${mode.underground ? 1 : 0}`;
+    const staticSig = `${deckField.version}~${lineSig}#${hubSig}#${mode.showRoutes ? 1 : 0}${mode.underground ? 1 : 0}`;
     const linesChanged = lineSig !== this.lastLineSig;
     this.mode = mode;
     this.routeLayer.visible = mode.showRoutes || mode.underground || this.draft !== null;

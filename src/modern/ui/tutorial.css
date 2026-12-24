@@ -1,0 +1,120 @@
+/* Kentora — öğretici kartı (üst-orta bildirim yığınının içinde) */
+.mod-tut {
+  position: relative; /* üstündeki kartın gölgesi başlığı karartmasın */
+  pointer-events: auto;
+  width: min(430px, calc(100dvw - 24px));
+  padding: 11px 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: rgba(19, 24, 36, 0.95);
+  border: 1px solid #c79a4a;
+  border-radius: 13px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.5);
+  color: var(--mod-text);
+}
+
+.mod-tut h2 {
+  margin: 0;
+  flex: 1;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1.25;
+  color: var(--mod-text);
+}
+
+.mod-tut p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.mod-tut p.mod-tut-why {
+  font-size: 12px;
+  color: var(--mod-sub);
+}
+
+.mod-tut p.mod-tut-poor {
+  font-size: 12px;
+  color: #ffd27a;
+}
+
+.mod-tut-head,
+.mod-tut-foot,
+.mod-tut-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mod-tut-foot:empty {
+  display: none;
+}
+
+.mod-tut-foot,
+.mod-tut-actions {
+  margin-top: 4px;
+}
+
+.mod-tut-foot .mod-progress-track {
+  flex: 1;
+}
+
+.mod-tut-count,
+.mod-tut-num {
+  font-size: 11.5px;
+  color: var(--mod-sub);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.mod-tut-foot button,
+.mod-tut-actions button {
+  padding: 5px 13px;
+  font-size: 12.5px;
+  font-weight: 700;
+  border-radius: 8px;
+}
+
+.mod-tut-foot button {
+  margin-left: auto;
+}
+
+@keyframes mod-tut-pulse {
+  0%,
+  100% {
+    box-shadow: inset 0 0 0 1px #ffd27a, 0 0 0 0 rgba(255, 210, 122, 0);
+  }
+  50% {
+    box-shadow: inset 0 0 0 2px #ffd27a, 0 0 12px 3px rgba(255, 210, 122, 0.55);
+  }
+}
+
+/* Telefon ve dokunmatik: kart haritaya yer bırakır (yığının konumu ve katmanı touch.css'te) */
+@media (max-width: 900px), (max-height: 500px), (hover: none) and (pointer: coarse) {
+  .mod-tut {
+    width: min(430px, calc(100vw - 16px));
+    padding: 8px 12px 9px;
+    gap: 4px;
+  }
+
+  /* Araç elde ya da panel açıkken yalnız ne yapılacağı kalır */
+  .modern-root:has(.tch-bar, .mod-drawer, .mod-inspector) .mod-tut-why {
+    display: none;
+  }
+}
+
+@media (max-height: 500px) and (min-width: 701px) {
+  .mod-tut {
+    width: min(340px, 44vw);
+  }
+
+  .mod-tut p {
+    font-size: 12px;
+    line-height: 1.35;
+  }
+
+  .mod-tut p.mod-tut-why {
+    display: none;
+  }
+}

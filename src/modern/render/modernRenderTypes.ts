@@ -2,6 +2,8 @@
 import type { ModernGame } from '../sim/modernGame';
 import type { ModernOverlay, ModernRoadType, ModernZoneType } from '../sim/types';
 import type { TransitDraft } from './modernTransit';
+import type { QualityProfile } from './quality';
+import type { ModernCamera } from './modernCamera';
 
 export type ModernRoadDrawMode = 'straight' | 'curve' | 'free';
 export type ModernZoneDrawMode = 'brush' | 'rect' | 'fill';
@@ -36,7 +38,7 @@ export interface ModernPreviewState {
 
 export interface ModernFollowedVehicle {
   id: number;
-  kind: 'car' | 'bus' | 'truck' | 'firetruck' | 'ambulance' | 'tram';
+  kind: 'car' | 'bus' | 'truck' | 'firetruck' | 'ambulance' | 'tram' | 'taxi';
   citizenName: string;
   roleLabel: string;
   originLabel: string;
@@ -62,6 +64,12 @@ export interface IModernRenderer {
   markDirty(): void;
   update(dtSec: number): void;
   getFps(): number;
+  /** Dokunmatik gezinme için kamera erişimi. */
+  readonly touchCamera: Pick<ModernCamera, 'panBy' | 'pinchBy' | 'fling'>;
+  /** Grafik kalitesi profili (yalnız çizim). */
+  setQuality(profile: QualityProfile): void;
+  /** Sim gününün geçen kesri (0..1): olay ekiplerinin akıcı hareketi için. */
+  setDayFraction?(f: number): void;
   /** Fotoğraf Modu vb. için canlı hava durumu önizlemesi ('sunny' | 'cloudy' | 'rain' | 'fog' | 'snow' | null). */
   setWeatherPreview?(cond: string | null): void;
   /** Ekranda tıklanan konuma en yakın hareketli aracı seçer. */
@@ -76,4 +84,8 @@ export interface IModernRenderer {
   setTransitDraft?(draft: TransitDraft | null): void;
   /** Grid hücresinin ekran (client) koordinatı. */
   gridToClient?(gx: number, gy: number): { x: number; y: number };
+  /** Ekranın dört köşesinin grid konumu (sol üst → sağ üst → sağ alt → sol alt); mini harita çerçevesi. */
+  getViewCorners?(): Array<{ gx: number; gy: number }>;
+  /** Bilgi katmanının karo rengi (mini harita aynı renkleri kullanır). */
+  overlayColorAt?(idx: number, overlay: ModernOverlay): { color: number; alpha: number } | null;
 }

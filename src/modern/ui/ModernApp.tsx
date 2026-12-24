@@ -78,8 +78,21 @@ import type {
   ModernTransitKind,
   ModernWeatherCondition,
 } from '../sim/types';
-import { useLang } from './useLang';
+import { withShortcut } from '../shortcuts';
+import { isSurfacePump, waterLevel } from '../sim/waterQuality';
+// Bileşen stilleri (touch.css, saves.css …) bunun üzerine yazar: önce yüklenmeli
 import './ModernApp.css';
+import { Minimap, MinimapButton } from './Minimap';
+import { ShortcutsLink, ShortcutsWindow } from './ShortcutsWindow';
+import { AchievementsDrawer, GoalsDrawer, ProgressTabs } from './GoalsDrawer';
+import { TutorialCard, TutorialLink, tutorialVisible } from './TutorialCard';
+import { EmergencyAlerts, EmergencyStatsCard } from './Emergencies';
+import { TaxiCard } from './TaxiCard';
+import { DirtyWaterStrip, WaterLegendNote, WaterQualityRow } from './WaterQuality';
+import { FpsMeter, GraphicsControls } from './GraphicsControls';
+import { SaveDialog, useSaves } from './SaveDialog';
+import { TouchActionBar, useLayoutVars } from './TouchControls';
+import { useLang } from './useLang';
 
 function useModernCtl(): void {
   const [, setTick] = useState(0);
@@ -137,6 +150,7 @@ const VEHICLE_KIND_ICONS: Record<ModernFollowedVehicle['kind'], string> = {
   firetruck: '🚒',
   ambulance: '🚑',
   tram: '🚊',
+  taxi: '🚕',
 };
 
 const SPEC_ICONS: Record<ModernDistrictSpecialization, string> = {
@@ -222,6 +236,7 @@ const OVERLAY_LIST: readonly OverlayMeta[] = [
   { id: 'traffic', gradient: 'linear-gradient(90deg, #3ec49a, #f0b44c, #e85468)' },
   { id: 'land_value', gradient: 'linear-gradient(90deg, #2c3a55, #3ec49a, #f0b44c)' },
   { id: 'pollution', gradient: 'linear-gradient(90deg, #24383b, #a87236, #b8324c)' },
+  { id: 'water_pollution', gradient: 'linear-gradient(90deg, #2f8fe0, #b8a13a, #6b3a16)' },
   { id: 'noise', gradient: 'linear-gradient(90deg, #283650, #f0b44c, #e85468)' },
   { id: 'wind', gradient: 'linear-gradient(90deg, #1d2a42, #4e8df5, #68f0d8)' },
   { id: 'resources', gradient: 'linear-gradient(90deg, #4e9e56, #d99b38, #7b66a8)' },
@@ -372,6 +387,9 @@ function ModernSetupScreen() {
   const [unlockAll, setUnlockAll] = useState(false);
   const [disasters, setDisasters] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [savesOpen, setSavesOpen] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  useSaves();
   const hasSaved = modernCtl.hasSave();
 
   const selectedCustomMap = selectedCustomId
@@ -447,7 +465,7 @@ function ModernSetupScreen() {
     if (busy) return;
     setBusy(true);
     try {
-      await modernCtl.loadSavedCity();
+      setLoadError((await modernCtl.loadSavedCity()) ? null : modernCtl.lastSaveError);
     } finally {
       setBusy(false);
     }
@@ -455,7 +473,9 @@ function ModernSetupScreen() {
 
   return (
     <div class="mod-setup-screen">
+      {savesOpen && <SaveDialog mode="menu" onClose={() => setSavesOpen(false)} />}
       <div class="mod-setup-panel">
+        {loadError && <div class="mod-toast err">{t(loadError)}</div>}
         <div class="mod-setup-head">
           <div class="mod-setup-title-wrap">
             <div class="mod-setup-logo">🏙</div>
@@ -480,6 +500,9 @@ function ModernSetupScreen() {
                 {t('ui.setup.continue')}
               </button>
             )}
+            <button type="button" class="mod-btn-ghost" disabled={busy} onClick={() => setSavesOpen(true)}>
+              {t('save.titleMenu')}
+            </button>
             <button class="mod-btn-ghost" disabled={busy} onClick={() => ctl.exitModernToMenu()}>
               {t('ui.setup.mainMenu')}
             </button>
@@ -890,16 +913,22 @@ function ModernInGameHud() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+  useLayoutVars();
 
   const g = modernCtl.game;
   if (!g) return null;
+  const rootClass = 'modern-root' + (modernCtl.touchUi ? ' touch-ui' : '');
 
   if (modernCtl.mapEditorMode) {
     return (
-      <div class="modern-root">
+      <div class={rootClass}>
         <ModernMapEditorBar />
+        <div class="mod-editor-touch">
+          <TouchActionBar />
+        </div>
         <ModernTopBannerStack />
         <ModernPreviewReadout />
+        <ShortcutsWindow />
       </div>
     );
   }
@@ -986,7 +1015,7 @@ function ModernInGameHud() {
   }
 
   return (
-    <div class="modern-root">
+    <div class={rootClass}>
       <ModernTopBar />
       <ModernTopBannerStack />
       <ModernLeftDrawer />
@@ -996,6 +1025,10 @@ function ModernInGameHud() {
       <ModernPreviewReadout />
       <ModernOverlayLegend />
       <ModernBottomDock />
+      <Minimap />
+      <ShortcutsWindow />
+      {modernCtl.graphics.showFps && <FpsMeter />}
+      {modernCtl.saveDialogOpen && <SaveDialog mode="game" onClose={() => modernCtl.setSaveDialog(false)} />}
     </div>
   );
 }
@@ -1004,6 +1037,7 @@ function ModernInGameHud() {
 
 function ModernTopBar() {
   const [openPop, setOpenPop] = useState<'none' | 'time' | 'weather' | 'audio'>('none');
+  const [more, setMore] = useState(false);
   const g = modernCtl.game!;
   const s = g.state;
 
@@ -1051,7 +1085,7 @@ function ModernTopBar() {
   };
 
   return (
-    <header class="mod-topbar">
+    <header class={'mod-topbar' + (more ? ' more-open' : '')}>
       <div class="mod-tb-city">
         <span class="mod-city-name" title={s.cityName}>
           {s.cityName}
@@ -1070,6 +1104,7 @@ function ModernTopBar() {
       </div>
 
       <div class="mod-tb-metrics">
+        <span class="mod-date-mini">{fmtDate(s.date.y, s.date.m, s.date.d)}</span>
         <div
           class="mod-metric"
           title={t('ui.top.popTitle')}
@@ -1087,6 +1122,7 @@ function ModernTopBar() {
         <div
           class="mod-metric"
           title={t('ui.top.moneyTitle')}
+          data-tut="panel:budget"
           onClick={() => modernCtl.setDrawer('budget')}
         >
           <span class="mod-warn">₵</span>
@@ -1190,7 +1226,7 @@ function ModernTopBar() {
       <div class="mod-tb-spacer" />
 
       <div class="mod-tb-controls">
-        <span class="mod-date-pill">{fmtDate(s.date.y, s.date.m, s.date.d)}</span>
+        <span class="mod-date-pill mod-tb-extra">{fmtDate(s.date.y, s.date.m, s.date.d)}</span>
 
         <div class="mod-seg" role="group" aria-label={t('ui.top.speed')}>
           <button
@@ -1205,6 +1241,7 @@ function ModernTopBar() {
               key={sp}
               class={!s.paused && s.speed === sp ? 'active' : ''}
               title={t('ui.top.speedN', { n: String(sp) })}
+              data-tut="time:play"
               onClick={() => modernCtl.setSpeed(sp)}
             >
               {sp}×
@@ -1213,7 +1250,7 @@ function ModernTopBar() {
         </div>
 
         {/* Hava & Mevsim Seçici */}
-        <div class="mod-time-wrap">
+        <div class="mod-time-wrap mod-tb-extra">
           <button
             class={'mod-icon-btn' + (openPop === 'weather' ? ' active' : '')}
             title={[
@@ -1269,7 +1306,7 @@ function ModernTopBar() {
         </div>
 
         {/* Saat Seçici */}
-        <div class="mod-time-wrap">
+        <div class="mod-time-wrap mod-tb-extra">
           <button
             class={'mod-icon-btn' + (openPop === 'time' ? ' active' : '')}
             title={t('ui.time.pickerTitle')}
@@ -1317,7 +1354,7 @@ function ModernTopBar() {
         </div>
 
         <button
-          class={'mod-icon-btn' + (modernCtl.followedVehicle ? ' active' : '')}
+          class={'mod-icon-btn mod-tb-extra' + (modernCtl.followedVehicle ? ' active' : '')}
           title={t('ui.top.followTitle')}
           onClick={() => modernCtl.followRandomVehicle()}
         >
@@ -1325,7 +1362,7 @@ function ModernTopBar() {
         </button>
 
         <button
-          class="mod-icon-btn"
+          class="mod-icon-btn mod-tb-extra"
           title={t('ui.top.photoTitle')}
           onClick={() => modernCtl.toggleHudHidden()}
         >
@@ -1334,8 +1371,8 @@ function ModernTopBar() {
 
         <button
           class="mod-icon-btn"
-          title={t('ui.top.quickSave')}
-          onClick={() => modernCtl.saveCity(false)}
+          title={t('ui.top.saveMenu')}
+          onClick={() => modernCtl.setSaveDialog(true)}
         >
           💾
         </button>
@@ -1404,16 +1441,34 @@ function ModernTopBar() {
                 />
                 <span>{t('ui.audio.mute')}</span>
               </label>
+              <GraphicsControls />
               <div class="mod-section-label mod-lang-label">{t('ui.settings.language')}</div>
               <LangToggle />
+              <ShortcutsLink onOpen={() => setOpenPop('none')} />
+              <TutorialLink onOpen={() => setOpenPop('none')} />
             </div>
           )}
         </div>
 
         <button
-          class="mod-icon-btn"
+          type="button"
+          class={'mod-icon-btn mod-more-btn' + (more ? ' active' : '')}
+          title={t('touch.more')}
+          aria-label={t('touch.more')}
+          aria-expanded={more}
+          onClick={() => {
+            modernSound.play('click');
+            setOpenPop('none');
+            setMore((v) => !v);
+          }}
+        >
+          ⋯
+        </button>
+
+        <button
+          class="mod-icon-btn mod-menu-btn"
           title={t('ui.top.menuTitle')}
-          onClick={() => modernCtl.exitToMenu()}
+          onClick={() => void modernCtl.exitToMenu()}
         >
           {t('ui.top.menu')}
         </button>
@@ -1642,14 +1697,17 @@ function ModernTopBannerStack() {
     ((powerDeficit && !modernCtl.utilityCrisisDismissedPower) ||
       ((waterDeficit || sewageDeficit) && !modernCtl.utilityCrisisDismissedWater));
   const hasMilestoneBanner = !modernCtl.mapEditorMode && Boolean(modernCtl.milestoneBanner);
+  const showTutorial = tutorialVisible();
   const zg = s?.zoneGrowth;
   const showGrowthHint =
+    !showTutorial &&
     Boolean(s && zg) &&
     !modernCtl.mapEditorMode &&
     zg!.empty > 0 &&
     zg!.ready === 0 &&
     (growthHintDismissedTick < 0 || s!.tick - growthHintDismissedTick > 30);
   const showStarterGuide =
+    !showTutorial &&
     !showGrowthHint &&
     Boolean(s) &&
     !modernCtl.mapEditorMode &&
@@ -1661,8 +1719,11 @@ function ModernTopBannerStack() {
     !hasDisaster &&
     !hasUtilityCrisis &&
     !hasMilestoneBanner &&
+    !showTutorial &&
     !showStarterGuide &&
     !showGrowthHint &&
+    modernCtl.emergencyNotices.list.length === 0 &&
+    (modernCtl.game?.state.waterQuality?.affected ?? 0) === 0 &&
     modernCtl.toasts.length === 0
   ) {
     return null;
@@ -1671,7 +1732,10 @@ function ModernTopBannerStack() {
     <div class="mod-top-banner-stack">
       {hasDisaster && <ModernDisasterBanner />}
       {hasUtilityCrisis && <ModernUtilityCrisisBanner />}
+      <DirtyWaterStrip />
+      <EmergencyAlerts />
       {hasMilestoneBanner && <ModernMilestoneBannerCard />}
+      {showTutorial && <TutorialCard />}
       {showGrowthHint && <ModernGrowthHint />}
       {showStarterGuide && (
         <div class="mod-starter-guide">
@@ -1730,6 +1794,8 @@ function ModernLeftDrawer() {
   if (d === 'stats') return <StatsDrawer />;
   if (d === 'transit') return <TransitDrawer />;
   if (d === 'districts') return <DistrictsDrawer />;
+  if (d === 'goals') return <GoalsDrawer />;
+  if (d === 'achievements') return <AchievementsDrawer />;
   return null;
 }
 
@@ -2140,6 +2206,7 @@ function MilestonesDrawer() {
         </button>
       </div>
       <div class="mod-drawer-body">
+        <ProgressTabs />
         <div class="mod-tile-box">
           <div>
             <div style={{ fontWeight: 700, fontSize: '12px' }}>
@@ -2338,6 +2405,8 @@ function StatsDrawer() {
           </div>
         </div>
 
+        <EmergencyStatsCard />
+
         <div class="mod-chart-card">
           <div class="mod-section-label" style={{ marginBottom: 0 }}>
             {t('ui.stats.popGrowth', { n: String(hist.length) })}
@@ -2506,7 +2575,8 @@ function TransitDrawer() {
                   key={tk.kind}
                   type="button"
                   class={'mod-submode-btn' + (active ? ' active' : '')}
-                  onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
+                  data-tut={`line:${tk.kind}`}
+                onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
                 >
                   {tk.icon} {transitKindShort(tk.kind)}
                 </button>
@@ -2553,6 +2623,8 @@ function TransitDrawer() {
             </div>
           </div>
         )}
+
+        <TaxiCard />
 
         <div>
           <div class="mod-section-label">{t('ui.transit.activeLines', { n: String(lines.length) })}</div>
@@ -2892,6 +2964,10 @@ function DistrictsDrawer() {
 /* --- SAĞ BİNA DENETİM KARTI (Inspector) --- */
 
 function getBuildingRecommendation(b: ModernBuilding, def: ModernBuildingDef | undefined): string {
+  if (b.alerts.includes('fire')) return t('ui.tip.fire');
+  if (b.alerts.includes('crime')) return t('ui.tip.crime');
+  if (b.alerts.includes('dirty_water')) return t('ui.tip.dirtyWater');
+  if (isSurfacePump(b.defId) && waterLevel(b.waterPol ?? 0) >= 2) return t('ui.tip.dirtyPump');
   if (b.alerts.includes('no_power')) {
     return t('ui.tip.noPower');
   }
@@ -3020,6 +3096,14 @@ function ModernBuildingInspector() {
                 {alertText(al)}
               </span>
             ))}
+          </div>
+        )}
+
+        <WaterQualityRow b={b} />
+
+        {(b.fireDamage ?? 0) > 0 && !b.alerts.includes('fire') && (
+          <div class="mod-setup-hint">
+            {t('ui.em.damage')}: {fmtPct(b.fireDamage ?? 0)} · {t('ui.em.damageHint')}
           </div>
         )}
 
@@ -3206,6 +3290,7 @@ function ModernPreviewReadout() {
             type="button"
             class="mod-btn-sage mod-mini-pill-btn"
             disabled={modernCtl.transitStops.length < 2}
+            data-tut="line:finish"
             onClick={() => modernCtl.finishTransitLine()}
           >
             {t('ui.transit.finish')}
@@ -3289,6 +3374,7 @@ function ModernOverlayLegend() {
         <span>{t(`ui.overlay.${meta.id}.low`)}</span>
         <span>{t(`ui.overlay.${meta.id}.high`)}</span>
       </div>
+      {meta.id === 'water_pollution' && <WaterLegendNote />}
     </div>
   );
 }
@@ -3512,6 +3598,7 @@ function ModernSubTray() {
                 type="button"
                 class={'mod-item-card' + (active ? ' active' : '') + (locked ? ' locked' : '')}
                 title={catText('road', r.id, 'description')}
+                data-tut={`item:${r.id}`}
                 onClick={() => modernCtl.selectRoadType(r.id)}
               >
                 <div class="mod-item-thumb">
@@ -3573,6 +3660,7 @@ function ModernSubTray() {
                 type="button"
                 class={'mod-item-card' + (active ? ' active' : '') + (locked ? ' locked' : '')}
                 title={catText('zone', z.id, 'description')}
+                data-tut={`item:${z.id}`}
                 onClick={() => modernCtl.selectZoneType(z.id)}
               >
                 <div class="mod-item-thumb">
@@ -3619,6 +3707,7 @@ function ModernSubTray() {
             type="button"
             class={'mod-item-card' + (modernCtl.tool.kind === 'pipe' ? ' active' : '')}
             title={t('ui.pipe.title')}
+            data-tut="item:pipe"
             onClick={() => modernCtl.setTool({ kind: 'pipe' })}
           >
             <div class="mod-item-thumb">
@@ -3653,6 +3742,7 @@ function ModernSubTray() {
                   ? `${catText('bld', id, 'description')} ${t('ui.pylon.note', { span: String(POWER_MAX_WATER_SPAN) })}`
                   : catText('bld', id, 'description')
               }
+              data-tut={`item:${id}`}
               onClick={() => modernCtl.selectBuilding(id)}
             >
               <div class="mod-item-thumb">
@@ -3744,6 +3834,7 @@ function ModernSubTray() {
                   (tool.kind === 'transit_line' && tool.transitKind === tk.kind ? ' active' : '')
                 }
                 title={t('ui.transit.drawTitle', { kind: transitKindLabel(tk.kind), req: transitKindRequirement(tk.kind) })}
+                data-tut={`line:${tk.kind}`}
                 onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
               >
                 {tk.icon} {transitKindLabel(tk.kind)}
@@ -3760,6 +3851,7 @@ function ModernSubTray() {
                   (tool.kind === 'transit_line' && tool.transitKind === tk.kind ? ' active' : '')
                 }
                 title={t('ui.transit.drawTitle', { kind: transitKindLabel(tk.kind), req: transitKindRequirement(tk.kind) })}
+                data-tut={`line:${tk.kind}`}
                 onClick={() => modernCtl.selectTransitLineTool(tk.kind)}
               >
                 {tk.icon} {transitKindLabel(tk.kind)}
@@ -3893,6 +3985,7 @@ function ModernBottomDock() {
 
   return (
     <div class="mod-dock-wrap">
+      <TouchActionBar />
       <ModernSubTray />
 
       <div class="mod-dock">
@@ -3927,6 +4020,7 @@ function ModernBottomDock() {
             <button
               class={'mod-qbtn' + (modernCtl.drawer === 'budget' ? ' active' : '')}
               title={t('ui.dock.budget')}
+              data-tut="panel:budget"
               onClick={() => modernCtl.setDrawer('budget')}
             >
               ₵
@@ -3941,10 +4035,19 @@ function ModernBottomDock() {
             <button
               class="mod-qbtn"
               disabled={!modernCtl.canUndo()}
-              title={t('ui.undoTitle')}
+              title={withShortcut(t('ui.undoTitle'), 'undo')}
               onClick={() => modernCtl.undoLastAction()}
             >
               ↩
+            </button>
+            <button
+              class="mod-qbtn"
+              data-hud="redo"
+              disabled={!modernCtl.canRedo()}
+              title={withShortcut(t('ui.redoTitle'), 'redo')}
+              onClick={() => modernCtl.redoLastAction()}
+            >
+              ↪
             </button>
             <button
               class={'mod-qbtn' + (modernCtl.tool.kind === 'tile_buy' ? ' active' : '')}
@@ -3977,6 +4080,7 @@ function ModernBottomDock() {
             >
               📊
             </button>
+            <MinimapButton />
           </div>
         </div>
 
@@ -3996,7 +4100,8 @@ function ModernBottomDock() {
                   (cat.id === 'bulldoze' ? ' bulldoze' : '') +
                   (active ? ' active' : '')
                 }
-                title={cat.id === 'bulldoze' ? t('ui.cat.bulldozeTitle') : t(`ui.cat.${cat.id}`)}
+                title={withShortcut(cat.id === 'bulldoze' ? t('ui.cat.bulldozeTitle') : t(`ui.cat.${cat.id}`), `cat.${cat.id}`)}
+                data-tut={`cat:${cat.id}`}
                 onClick={() => modernCtl.selectCategory(cat.id)}
               >
                 {cat.emoji ? (

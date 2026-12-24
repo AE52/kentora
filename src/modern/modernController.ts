@@ -1,9 +1,12 @@
 // Kentora — Kontrolcü, Araçlar, Önizleme, Girdi, Ses ve Simülasyon Döngüsü.
 
 import { ctl } from '../controller';
+import { EmergencyNotices } from './emergencyNotices';
+import { forecastPlacement, isSurfacePump } from './sim/waterQuality';
 import { modernSound, type ModernAudioSettings, type ModernWeather } from './audio/modernSound';
 import { loadModernAssets } from './render/modernAssets';
 import { ModernRenderer } from './render/modernRenderer';
+import { GraphicsSettings } from './render/quality';
 import type {
   IModernRenderer,
   ModernFollowedVehicle,
@@ -23,6 +26,12 @@ import {
   ZONE_CATALOG,
 } from './sim/catalog';
 import { ModernGame, saveCustomMap } from './sim/modernGame';
+import { CitySaves } from './saves/citySaves';
+import { saveManager } from './saves/saveManager';
+import { toSaveError, type SaveError, type SaveMeta } from './saves/saveTypes';
+import { captureThumb } from './saves/thumbnail';
+import { TouchInput, type TouchPoint, type TouchToolMode } from './input/touchInput';
+import { installTouchSnapGuard } from './input/touchSnap';
 import { transitLineCost } from './sim/transitRoutes';
 import {
   ROAD_CODE_TO_TYPE,
@@ -67,6 +76,10 @@ import {
 import { catText } from './i18n/catalogText';
 import { fmtNum, onLangChange, t, tm, type TMsg } from './i18n/i18n';
 import { disasterName, resultReason, roadLevelText } from './i18n/simText';
+import { isTypingTarget, runShortcut } from './shortcuts';
+import { ProgressTracker } from './progress/progressTracker';
+import { offerTutorial } from './tutorial/tutorialPref';
+import { loadMinimapOpen, saveMinimapOpen } from './ui/minimapPref';
 
 export type ModernToolKind =
   | 'inspect'
@@ -101,7 +114,7 @@ export interface ModernTool {
   terraformMode?: ModernTerraformMode;
 }
 
-export type ModernDrawer = 'none' | 'budget' | 'feed' | 'milestones' | 'stats' | 'transit' | 'districts';
+export type ModernDrawer = 'none' | 'budget' | 'feed' | 'milestones' | 'stats' | 'transit' | 'districts' | 'goals' | 'achievements';
 export type ModernToolbarCategory =
   | 'roads'
   | 'zones'
@@ -316,6 +329,10 @@ export class ModernController {
   drawer: ModernDrawer = 'none';
   overlayMenuOpen = false;
   hudHidden = false;
+  shortcutsOpen = false;
+  /** Hedef bildirimleri ve bu tarayıcının başarımları. */
+  readonly progress = new ProgressTracker();
+  minimapOpen = loadMinimapOpen();
 
   selectedBuildingId: number | null = null;
   selectedIntersection: GridPt | null = null;
@@ -339,6 +356,26 @@ export class ModernController {
   assetsReady = false;
   assetsLoading = false;
 
+  readonly graphics = new GraphicsSettings(() => {
+    this.renderer?.setQuality(this.graphics.profile);
+    this.emit();
+  });
+
+  /** Kaydet / Yükle penceresi; `leaveBlocked`: çıkış kaydı yazılamadığı için açıldı. */
+  saveDialogOpen = false;
+  leaveBlocked = false;
+  readonly citySaves = new CitySaves({
+    game: () => (this.game && !this.mapEditorMode ? this.game : null),
+    thumb: () => captureThumb(ctl.app),
+    onAutosaveError: (err) => this.toast(t('save.autoFailed', { reason: t(`save.err.${err.code}`) }), 'warn'),
+  });
+
+  /** Süren ve yeni biten yangın/suç olaylarının bildirim listesi. */
+  readonly emergencyNotices = new EmergencyNotices();
+  private lastSirenMs = 0;
+  private noticesPending = false;
+  private noticesEmitMs = 0;
+
   toasts: ModernToast[] = [];
   milestoneBanner: ModernMilestoneBanner | null = null;
   popDelta = 0;
@@ -353,13 +390,13 @@ export class ModernController {
   private lastFrameMs = 0;
   private dayAccum = 0;
   private lastEmitMs = 0;
+  /** Kısıtlanan son güncelleme: sonraki karelerde çizilir (fare durunca önizleme çubuğu eski kalmasın). */
+  private emitPending = false;
   private lastAmbienceUpdateMs = 0;
   private lastFollowSyncMs = 0;
   private lastKnownPop = 0;
   private lastKnownMilestone = -1;
   private lastKnownDisasterTick = -1;
-  private lastAutoSaveYear = 2026;
-  private lastAutoSaveMonth = 1;
   private approxZoom = 0.92;
 
   // İşaretçi sürükleme / eğri durumları
@@ -394,6 +431,7 @@ export class ModernController {
 
   emit(): void {
     this.version++;
+    this.emitPending = false;
     this.lastEmitMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     for (const fn of this.listeners) fn();
   }
@@ -402,6 +440,8 @@ export class ModernController {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (now - this.lastEmitMs >= 110) {
       this.emit();
+    } else {
+      this.emitPending = true;
     }
   }
 
@@ -419,7 +459,7 @@ export class ModernController {
   }
 
   hasSave(): boolean {
-    return ModernGame.hasSave();
+    return saveManager.hasAny();
   }
 
   toast(text: string, tone: ModernToast['tone'] = 'info'): void {
@@ -580,6 +620,8 @@ export class ModernController {
     if (trimmed) {
       game.state.cityName = trimmed.slice(0, 32);
     }
+    await saveManager.init().catch(() => {});
+    offerTutorial(game, this.hasSave());
     await this.mountGame(game, false);
     this.toast(t('ctrl.city.founded', { city: game.state.cityName }), 'ok');
   }
@@ -650,33 +692,57 @@ export class ModernController {
     ctl.openModernSetup();
   }
 
+  /** "Devam Et": en yeni kaydı açar. */
   async loadSavedCity(): Promise<boolean> {
-    const loaded = ModernGame.load();
-    if (!loaded) {
-      modernSound.play('error');
-      this.toast(t('ctrl.save.loadFailed'), 'err');
-      return false;
+    await saveManager.init();
+    const newest = saveManager.newest();
+    return newest ? this.loadCity(newest.id) : this.reportSaveError(toSaveError(null), 'ctrl.save.loadFailed');
+  }
+
+  /** Verilen kaydı açar; açık bir şehir varsa önce onun çıkış kaydını alır. */
+  async loadCity(id: string): Promise<boolean> {
+    try {
+      await this.citySaves.saveBeforeLeave();
+    } catch (err) {
+      return this.reportSaveError(toSaveError(err));
+    }
+    let loaded: { game: ModernGame; meta: SaveMeta };
+    try {
+      loaded = await saveManager.load(id);
+    } catch (err) {
+      return this.reportSaveError(toSaveError(err), 'ctrl.save.loadFailed');
     }
     modernSound.unlock();
     modernSound.play('click');
-    await this.mountGame(loaded, false);
-    this.toast(t('ctrl.save.loaded', { city: loaded.state.cityName }), 'ok');
+    await this.mountGame(loaded.game, false);
+    this.citySaves.attach(loaded.meta, performance.now());
+    this.toast(t('ctrl.save.loaded', { city: loaded.game.state.cityName }), 'ok');
     return true;
   }
 
-  saveCity(silent = false): boolean {
-    if (!this.game) return false;
-    const ok = this.game.save();
-    if (!silent) {
-      if (ok) {
-        modernSound.play('milestone');
-        this.toast(t('ctrl.save.ok'), 'ok');
-      } else {
-        modernSound.play('error');
-        this.toast(t('ctrl.save.failed'), 'err');
-      }
+  /** Son kayıt/yükleme hatasının metin anahtarı (menü ekranlarında bildirim yığını olmadığı için pencere gösterir). */
+  lastSaveError: string | null = null;
+
+  private reportSaveError(err: SaveError, key = `save.err.${err.code}`): false {
+    console.warn('Kayıt hatası:', err);
+    this.lastSaveError = key;
+    modernSound.play('error');
+    this.toast(t(key), 'err');
+    return false;
+  }
+
+  /** Hızlı kaydet (Ctrl+S): bağlı kayda yazar, yoksa yeni kayıt açar. */
+  async saveCity(): Promise<boolean> {
+    if (!this.game || this.mapEditorMode) return false;
+    try {
+      const res = await this.citySaves.quickSave();
+      if (!res) return false;
+      modernSound.play('milestone');
+      this.toast(t(res.forked ? 'save.forked' : 'save.done', { name: res.meta.name }), res.forked ? 'warn' : 'ok');
+      return true;
+    } catch (err) {
+      return this.reportSaveError(toSaveError(err));
     }
-    return ok;
   }
 
   private async ensureAssetsLoaded(): Promise<void> {
@@ -717,6 +783,7 @@ export class ModernController {
     this.drawer = 'none';
     this.overlayMenuOpen = false;
     this.hudHidden = false;
+    this.shortcutsOpen = false;
     this.selectedBuildingId = null;
     this.selectedIntersection = null;
     this.followedVehicle = null;
@@ -749,14 +816,15 @@ export class ModernController {
     this.lastKnownPop = game.state.pop;
     this.lastKnownMilestone = game.state.milestoneIdx;
     this.lastKnownDisasterTick = game.state.activeDisaster?.startedTick ?? -1;
-    this.lastAutoSaveYear = game.state.date.y;
-    this.lastAutoSaveMonth = game.state.date.m;
+    this.emergencyNotices.reset(game.state);
     this.resetGestureState();
 
     if (ctl.app) {
       const renderer = new ModernRenderer(ctl.app, game);
       this.renderer = renderer;
       renderer.mount();
+      renderer.setQuality(this.graphics.profile);
+      this.graphics.restart();
       renderer.setDayTime(this.dayHour);
       renderer.setWeatherPreview?.(null);
       const anchor = game.state.externals.starterAnchor;
@@ -765,6 +833,9 @@ export class ModernController {
       this.installInputListeners(ctl.app.canvas);
     }
 
+    this.saveDialogOpen = false;
+    this.leaveBlocked = false;
+    this.citySaves.attach(null, performance.now());
     this.soundUnsub = modernSound.subscribe(() => this.emit());
     ctl.enterModernMode();
     modernSound.unlock();
@@ -776,6 +847,7 @@ export class ModernController {
 
   unmount(): void {
     this.stopLoop();
+    this.progress.flush();
     this.cleanupInput?.();
     this.cleanupInput = null;
     this.firstGestureCleanup?.();
@@ -824,12 +896,28 @@ export class ModernController {
     this.hudHidden = false;
   }
 
-  exitToMenu(): void {
-    if (this.game && !this.mapEditorMode) {
-      this.game.save();
+  /** Kaydedip ana menüye döner; kayıt yazılamazsa şehirde kalır (`force`: yine de çık). */
+  async exitToMenu(force = false): Promise<boolean> {
+    if (!force) {
+      try {
+        await this.citySaves.saveBeforeLeave();
+      } catch (err) {
+        this.saveDialogOpen = true;
+        this.leaveBlocked = true;
+        return this.reportSaveError(toSaveError(err));
+      }
     }
+    this.saveDialogOpen = false;
     modernSound.play('click');
     ctl.exitModernToMenu();
+    return true;
+  }
+
+  setSaveDialog(open: boolean): void {
+    modernSound.play('click');
+    this.saveDialogOpen = open;
+    this.leaveBlocked = false;
+    this.emit();
   }
 
   // --- Simülasyon & Çizim Döngüsü ---
@@ -897,7 +985,7 @@ export class ModernController {
               }
               this.milestoneTimer = null;
             }, 10_000);
-            this.saveCity(true);
+            this.citySaves.onEvent(nowMs);
           }
         }
 
@@ -905,17 +993,6 @@ export class ModernController {
         if (s.activeDisaster && s.activeDisaster.startedTick !== this.lastKnownDisasterTick) {
           this.lastKnownDisasterTick = s.activeDisaster.startedTick;
           modernSound.play('disaster');
-        }
-
-        // Her 6 ayda bir otomatik kayıt
-        if (
-          !this.mapEditorMode &&
-          s.date.d === 1 &&
-          (s.date.y !== this.lastAutoSaveYear || Math.abs(s.date.m - this.lastAutoSaveMonth) >= 6)
-        ) {
-          this.lastAutoSaveYear = s.date.y;
-          this.lastAutoSaveMonth = s.date.m;
-          this.saveCity(true);
         }
       }
 
@@ -948,6 +1025,12 @@ export class ModernController {
     if (simStepped) {
       this.renderer?.markDirty();
     }
+    if (!this.mapEditorMode) {
+      for (const text of this.progress.update(this.game, nowMs)) {
+        modernSound.play('milestone');
+        this.toast(text, 'ok');
+      }
+    }
     // Basılı tutulan arazi fırçası: fare hareketsizken bile sürekli etki
     if (this.terraformStroke) {
       this.terraformStroke.accum += dt;
@@ -959,7 +1042,12 @@ export class ModernController {
       }
       if (this.terraformStroke && this.terraformStroke.accum > TERRAFORM_TICK_SEC) this.terraformStroke.accum = 0;
     }
+    if (this.emitPending) this.emitThrottled();
+    this.syncEmergencyNotices(nowMs);
+    this.renderer?.setDayFraction?.(this.dayAccum);
     this.renderer?.update(dt);
+    this.graphics.frame(rawDt);
+    this.citySaves.tick(nowMs);
 
     // Ortam ses peyzajını her ~0,5 sn'de bir güncelle
     if (nowMs - this.lastAmbienceUpdateMs >= 500) {
@@ -1168,6 +1256,36 @@ export class ModernController {
     this.renderer.centerOnTile(dis.centerX, dis.centerY);
   }
 
+  /** Yangın/suç bildirimlerini sim ile eşitler; yeni olayda siren çalar (en fazla 6 sn'de bir). */
+  private syncEmergencyNotices(nowMs: number): void {
+    if (!this.game) return;
+    const res = this.emergencyNotices.sync(this.game.state, nowMs);
+    if (res.started.length > 0 && nowMs - this.lastSirenMs > 6000) {
+      this.lastSirenMs = nowMs;
+      modernSound.play('siren');
+    }
+    // Son değişiklik kaybolmasın: bekleyen güncelleme sonraki karelerde mutlaka çizilir
+    if (res.changed) this.noticesPending = true;
+    if (this.noticesPending && (res.started.length > 0 || nowMs - this.noticesEmitMs > 250)) {
+      this.noticesPending = false;
+      this.noticesEmitMs = nowMs;
+      this.emit();
+    }
+  }
+
+  /** Bildirimden olay yerine git: kamera ortalanır, bina duruyorsa seçilir. */
+  focusEmergency(n: { x: number; y: number }): void {
+    if (!this.game || !this.renderer) return;
+    modernSound.play('click');
+    const b = this.game.getBuildingAt(Math.floor(n.x), Math.floor(n.y));
+    this.selectedIntersection = null;
+    this.followedVehicle = null;
+    this.selectedBuildingId = b?.id ?? null;
+    this.renderer.setSelectedBuildingId(this.selectedBuildingId);
+    this.renderer.centerOnTile(n.x - 0.5, n.y - 0.5);
+    this.emit();
+  }
+
   followVehicle(v: ModernFollowedVehicle): void {
     this.renderer?.followVehicle?.(v.id);
     this.followedVehicle = v;
@@ -1223,6 +1341,40 @@ export class ModernController {
       modernSound.play('error');
       this.toast(resultReason(res, 'ctrl.undo.nothing'), 'warn');
     }
+    this.emit();
+  }
+
+  canRedo(): boolean {
+    return this.game?.canRedo() ?? false;
+  }
+
+  redoLastAction(): void {
+    if (!this.game) return;
+    const res = this.game.redoLastAction();
+    if (res.ok) {
+      modernSound.play('build');
+      this.renderer?.markDirty();
+      if (this.hoveredCell) {
+        this.updateHoverPreview(this.hoveredCell);
+      }
+      this.toast(t('ctrl.redo.done'), 'info');
+    } else {
+      modernSound.play('error');
+      this.toast(resultReason(res, 'ctrl.redo.nothing'), 'warn');
+    }
+    this.emit();
+  }
+
+  toggleMinimap(): void {
+    modernSound.play('tab');
+    this.minimapOpen = !this.minimapOpen;
+    saveMinimapOpen(this.minimapOpen);
+    this.emit();
+  }
+
+  toggleShortcuts(open?: boolean): void {
+    modernSound.play('tab');
+    this.shortcutsOpen = open ?? !this.shortcutsOpen;
     this.emit();
   }
 
@@ -1920,100 +2072,51 @@ export class ModernController {
     this.dragPath = [];
     this.dragPathSeen.clear();
     this.curvePoints = [];
+    this.touchDraft = null;
   }
 
   // --- Klavye Kısayolları ---
 
   handleKeyDown(e: KeyboardEvent): void {
     if (ctl.screen !== 'modern' || !this.game) return;
-    if (
-      e.target instanceof HTMLInputElement ||
-      e.target instanceof HTMLTextAreaElement ||
-      e.target instanceof HTMLSelectElement
-    ) {
-      return;
-    }
+    if (isTypingTarget(e.target)) return;
+    runShortcut(this, e);
+  }
 
-    const k = e.key.toLowerCase();
-
-    if ((e.ctrlKey || e.metaKey) && k === 's') {
-      e.preventDefault();
-      if (this.mapEditorMode) {
-        this.saveEditorMap();
-      } else {
-        this.saveCity(false);
-      }
-      return;
-    }
-
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === 'z') {
-      e.preventDefault();
-      this.undoLastAction();
-      return;
-    }
-
-    if (e.key === ' ' && !this.mapEditorMode) {
-      e.preventDefault();
-      this.togglePause();
-    } else if (e.key === '1' && !this.mapEditorMode) {
-      this.setSpeed(1);
-    } else if (e.key === '2' && !this.mapEditorMode) {
-      this.setSpeed(2);
-    } else if (e.key === '3' && !this.mapEditorMode) {
-      this.setSpeed(3);
-    } else if (k === 'b') {
-      if (this.mapEditorMode) {
-        modernSound.play('click');
-        this.setTool({ kind: 'bulldoze' });
-      } else {
-        this.selectCategory('bulldoze');
-      }
-    } else if (e.key === 'F9') {
-      e.preventDefault();
+  /** Esc: en üstteki açık şeyi kapatır (pencere → çizim → menü → araç → çekmece → seçim → katman). */
+  handleEscape(): void {
+    if (this.shortcutsOpen) {
+      this.toggleShortcuts(false);
+    } else if (this.hudHidden) {
       this.toggleHudHidden();
-    } else if (k === 'f' && !this.mapEditorMode) {
-      this.toggleHudHidden();
-    } else if (e.key === 'PageUp' && this.tool.kind === 'road') {
-      e.preventDefault();
-      this.stepRoadLevel(1);
-    } else if (e.key === 'PageDown' && this.tool.kind === 'road') {
-      e.preventDefault();
-      this.stepRoadLevel(-1);
-    } else if (e.key === 'Enter' && this.tool.kind === 'transit_line' && this.transitStops.length >= 2) {
-      e.preventDefault();
-      this.finishTransitLine();
-    } else if (e.key === 'Escape') {
-      if (this.hudHidden) {
-        this.toggleHudHidden();
-      } else if (this.followedVehicle !== null) {
-        this.stopFollowingVehicle();
-      } else if (this.tool.kind === 'transit_line' && this.transitStops.length > 0) {
-        this.cancelTransitLine();
-      } else if (this.curvePoints.length > 0) {
-        this.curvePoints = [];
-        this.preview = null;
-        this.renderer?.setPreview(null);
-        modernSound.play('click');
-        this.emit();
-      } else if (this.overlayMenuOpen) {
-        this.toggleOverlayMenu(false);
-      } else if (!this.mapEditorMode && (this.tool.kind !== 'inspect' || this.activeCategory !== null)) {
-        this.activeCategory = null;
-        this.setTool({ kind: 'inspect' });
-        modernSound.play('click');
-      } else if (this.drawer !== 'none') {
-        this.drawer = 'none';
-        modernSound.play('click');
-        this.emit();
-      } else if (this.selectedBuildingId !== null || this.selectedIntersection !== null) {
-        this.selectedBuildingId = null;
-        this.selectedIntersection = null;
-        this.renderer?.setSelectedBuildingId(null);
-        modernSound.play('click');
-        this.emit();
-      } else if (this.overlay !== 'none') {
-        this.setOverlay('none');
-      }
+    } else if (this.followedVehicle !== null) {
+      this.stopFollowingVehicle();
+    } else if (this.tool.kind === 'transit_line' && this.transitStops.length > 0) {
+      this.cancelTransitLine();
+    } else if (this.curvePoints.length > 0) {
+      this.curvePoints = [];
+      this.preview = null;
+      this.renderer?.setPreview(null);
+      modernSound.play('click');
+      this.emit();
+    } else if (this.overlayMenuOpen) {
+      this.toggleOverlayMenu(false);
+    } else if (!this.mapEditorMode && (this.tool.kind !== 'inspect' || this.activeCategory !== null)) {
+      this.activeCategory = null;
+      this.setTool({ kind: 'inspect' });
+      modernSound.play('click');
+    } else if (this.drawer !== 'none') {
+      this.drawer = 'none';
+      modernSound.play('click');
+      this.emit();
+    } else if (this.selectedBuildingId !== null || this.selectedIntersection !== null) {
+      this.selectedBuildingId = null;
+      this.selectedIntersection = null;
+      this.renderer?.setSelectedBuildingId(null);
+      modernSound.play('click');
+      this.emit();
+    } else if (this.overlay !== 'none') {
+      this.setOverlay('none');
     }
   }
 
@@ -2024,6 +2127,14 @@ export class ModernController {
 
     const onPointerDown = (e: PointerEvent) => {
       if (!this.game || !this.renderer) return;
+      if (e.pointerType === 'touch') {
+        if (this.overlayMenuOpen) this.overlayMenuOpen = false;
+        this.setTouchUi(true);
+        this.touch.down(e.pointerId, e.clientX, e.clientY);
+        return;
+      }
+      this.setTouchUi(false);
+      this.touchDraft = null;
       if (e.button === 2 && this.tool.kind === 'transit_line') {
         this.rightClickStart = { x: e.clientX, y: e.clientY };
         return;
@@ -2044,6 +2155,7 @@ export class ModernController {
     };
 
     const onCanvasMove = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
       if (this.dragging || !this.game || !this.renderer) return;
       const cell = this.renderer.screenToGrid(e.clientX, e.clientY);
       if (!cell) {
@@ -2061,6 +2173,10 @@ export class ModernController {
     };
 
     const onWindowMove = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') {
+        this.touch.move(e.pointerId, e.clientX, e.clientY, performance.now());
+        return;
+      }
       if (!this.dragging || !this.game || !this.renderer) return;
       const cell = this.renderer.screenToGrid(e.clientX, e.clientY);
       if (!cell) return;
@@ -2072,6 +2188,11 @@ export class ModernController {
     };
 
     const onWindowUp = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') {
+        if (e.type === 'pointercancel') this.touch.cancel(e.pointerId);
+        else this.touch.up(e.pointerId, e.clientX, e.clientY, performance.now());
+        return;
+      }
       if (e.button === 2 && this.rightClickStart) {
         const start = this.rightClickStart;
         this.rightClickStart = null;
@@ -2093,8 +2214,8 @@ export class ModernController {
       this.handlePointerUp(pt, e.shiftKey);
     };
 
-    const onCanvasLeave = () => {
-      if (this.dragging) return;
+    const onCanvasLeave = (e: PointerEvent) => {
+      if (this.dragging || e.pointerType === 'touch') return;
       this.hoveredCell = null;
       this.renderer?.setHoveredCell(-1, -1);
       if (this.curvePoints.length === 0 && this.transitStops.length === 0) {
@@ -2106,20 +2227,213 @@ export class ModernController {
     };
 
     canvas.addEventListener('pointerdown', onPointerDown);
+    const removeSnapGuard = installTouchSnapGuard(canvas, onPointerDown);
     canvas.addEventListener('pointermove', onCanvasMove);
     canvas.addEventListener('pointerleave', onCanvasLeave);
     window.addEventListener('pointermove', onWindowMove);
     window.addEventListener('pointerup', onWindowUp);
     window.addEventListener('pointercancel', onWindowUp);
 
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') this.touch.cancel();
+    };
+    document.addEventListener('visibilitychange', onHide);
+
     this.cleanupInput = () => {
+      this.touch.cancel();
+      document.removeEventListener('visibilitychange', onHide);
       canvas.removeEventListener('pointerdown', onPointerDown);
+      removeSnapGuard();
       canvas.removeEventListener('pointermove', onCanvasMove);
       canvas.removeEventListener('pointerleave', onCanvasLeave);
       window.removeEventListener('pointermove', onWindowMove);
       window.removeEventListener('pointerup', onWindowUp);
       window.removeEventListener('pointercancel', onWindowUp);
     };
+  }
+
+  // --- Dokunmatik ---
+
+  /** Son girdi dokunmatikse ekran üstü araç düğmeleri gösterilir. */
+  touchUi = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(hover: none) and (pointer: coarse)').matches);
+  /** Parmak kalktıktan sonra onay bekleyen çizim ya da yerleştirme. */
+  touchDraft: GridPt | null = null;
+
+  /** Eğri yolun ilk noktaları konmuş mu? */
+  get touchCurveActive(): boolean {
+    return this.curvePoints.length > 0;
+  }
+
+  private setTouchUi(on: boolean): void {
+    if (this.touchUi === on) return;
+    this.touchUi = on;
+    this.emit();
+  }
+
+  private readonly touch = new TouchInput({
+    mode: () => this.touchMode(),
+    tap: (p) => this.touchTap(p),
+    drawStart: (p) => {
+      const pt = this.touchCell(p);
+      if (!pt) return;
+      this.touchDraft = null;
+      this.dragStart = null;
+      this.handlePointerDown(pt, p.x, p.y);
+    },
+    drawMove: (p) => {
+      const pt = this.touchCell(p);
+      if (pt && this.dragging) this.handlePointerDragMove(pt, false);
+    },
+    drawEnd: (p) => this.touchDrawEnd(p),
+    drawCancel: () => this.touchCancelDraw(),
+    aimMove: (p) => {
+      this.touchDraft = null;
+      const pt = this.touchCell(p);
+      if (pt) this.updateHoverPreview(pt);
+    },
+    aimEnd: (p) => this.touchTap(p),
+    longPress: () => this.touchLongPress(),
+    panBy: (dx, dy) => this.renderer?.touchCamera.panBy(dx, dy),
+    pinch: (from, to, scale) => this.renderer?.touchCamera.pinchBy(from.x, from.y, to.x, to.y, scale),
+    fling: (vx, vy) => this.renderer?.touchCamera.fling(vx, vy),
+  });
+
+  private touchMode(): TouchToolMode {
+    switch (this.tool.kind) {
+      case 'inspect':
+        return 'pan';
+      case 'building':
+      case 'tile_buy':
+      case 'transit_line':
+        return 'aim';
+      case 'road':
+        return (this.tool.roadDrawMode ?? this.roadDrawMode) === 'curve' ? 'aim' : 'drag';
+      case 'zone':
+        return (this.tool.zoneDrawMode ?? this.zoneDrawMode) === 'fill' ? 'aim' : 'drag';
+      default:
+        return 'drag';
+    }
+  }
+
+  /** Parasal ya da yıkıcı araçlarda parmak kalkınca hemen uygulanmaz; ekrandaki onay düğmesi beklenir. */
+  private touchNeedsConfirm(): boolean {
+    const k = this.tool.kind;
+    if (k === 'road' && this.touchMode() === 'aim') return this.curvePoints.length === 2;
+    return k === 'road' || k === 'power_line' || k === 'pipe' || k === 'building' || k === 'tile_buy' || k === 'bulldoze';
+  }
+
+  private touchCell(p: TouchPoint): GridPt | null {
+    const cell = this.renderer?.screenToGrid(p.x, p.y);
+    if (!cell) return null;
+    const pt = { x: cell.gx, y: cell.gy };
+    this.hoveredCell = pt;
+    this.renderer?.setHoveredCell(pt.x, pt.y);
+    return pt;
+  }
+
+  private touchTap(p: TouchPoint): void {
+    if (this.touchMode() === 'drag') {
+      // Tek dokunuş: tek karoluk çizim
+      const pt = this.touchCell(p);
+      if (!pt) return;
+      this.touchDraft = null;
+      this.dragStart = null;
+      this.handlePointerDown(pt, p.x, p.y);
+      this.touchDrawEnd(p);
+      return;
+    }
+    const pt = this.touchCell(p);
+    if (!pt) return;
+    if (this.tool.kind !== 'inspect' && this.touchNeedsConfirm()) {
+      this.touchDraft = null;
+      this.updateHoverPreview(pt);
+      this.touchDraft = pt;
+      this.emit();
+      return;
+    }
+    this.handlePointerDown(pt, p.x, p.y);
+    if (this.tool.kind === 'inspect') {
+      this.hoveredCell = null;
+      this.renderer?.setHoveredCell(-1, -1);
+    }
+    this.emit();
+  }
+
+  private touchDrawEnd(p: TouchPoint): void {
+    if (!this.dragging) return;
+    const pt = this.touchCell(p) ?? this.hoveredCell ?? this.dragStart;
+    if (!pt) return;
+    if (!this.touchNeedsConfirm()) {
+      this.handlePointerUp(pt, false);
+      this.clearTouchHover();
+      return;
+    }
+    this.handlePointerDragMove(pt, false);
+    this.dragging = false;
+    this.touchDraft = pt;
+    this.emit();
+  }
+
+  /** Parmak ekrandan kalkınca imleç karosu kalmasın (eğri ve hat çizimi sürerken önizleme korunur). */
+  private clearTouchHover(): void {
+    this.hoveredCell = null;
+    this.renderer?.setHoveredCell(-1, -1);
+    if (this.curvePoints.length === 0 && this.transitStops.length === 0) this.setLivePreview(null);
+    this.emit();
+  }
+
+  private touchCancelDraw(): void {
+    const stroke = this.terraformStroke;
+    this.dragging = false;
+    this.dragStart = null;
+    this.dragPath = [];
+    this.dragPathSeen.clear();
+    this.touchDraft = null;
+    if (stroke) {
+      this.endTerraformStroke();
+      this.game?.cancelLastStroke(stroke.id);
+      this.terraformStrokeCost = 0;
+      this.renderer?.markDirty();
+    }
+    this.clearTouchHover();
+  }
+
+  /** Uzun basış = sağ tık / Esc: hattı bitirir ya da başlanmış eğriyi bırakır. */
+  private touchLongPress(): boolean {
+    if (this.tool.kind === 'transit_line' && this.transitStops.length > 0) {
+      if (this.transitStops.length >= 2) this.finishTransitLine();
+      else this.undoTransitStop();
+      return true;
+    }
+    if (this.curvePoints.length > 0) {
+      this.cancelTouchDraft();
+      return true;
+    }
+    return false;
+  }
+
+  /** ✓ düğmesi: bekleyen çizimi uygular. */
+  confirmTouchDraft(): void {
+    const pt = this.touchDraft;
+    if (!pt) return;
+    this.touchDraft = null;
+    if (this.touchMode() === 'aim') this.handlePointerDown(pt, 0, 0);
+    else this.handlePointerUp(pt, false);
+    this.clearTouchHover();
+  }
+
+  /** ✕ düğmesi: bekleyen çizimi ya da başlanmış eğriyi bırakır. */
+  cancelTouchDraft(): void {
+    modernSound.play('click');
+    this.curvePoints = [];
+    this.touchCancelDraw();
+  }
+
+  /** Araçtan çık (Esc karşılığı). */
+  exitTool(): void {
+    modernSound.play('click');
+    this.activeCategory = null;
+    this.setTool({ kind: 'inspect' });
   }
 
   private handlePointerDown(pt: GridPt, clientX: number, clientY: number): void {
@@ -2665,6 +2979,11 @@ export class ModernController {
 
   private updateHoverPreview(pt: GridPt): void {
     if (!this.game) return;
+    // Onay bekleyen dokunmatik çizim varken (ör. kot değişti) önizleme çizimin tamamını göstermeyi sürdürür
+    if (this.touchDraft && this.dragStart) {
+      this.handlePointerDragMove(this.touchDraft, false);
+      return;
+    }
 
     switch (this.tool.kind) {
       case 'inspect':
@@ -3125,6 +3444,8 @@ export class ModernController {
       extra = t('ctrl.prev.radius', { r: String(def.serviceRadius) });
     }
 
+    if (check.ok) extra += this.waterForecastText(defId, bx, by);
+
     return {
       kind: 'building',
       cells,
@@ -3134,6 +3455,38 @@ export class ModernController {
       label: `${catText('bld', defId)}${extra}`,
       invalidReason: checkReason,
     };
+  }
+
+  private waterForecastKey = '';
+  private waterForecastCache = '';
+
+  /** Pompa/deşarj önizlemesi: bu noktada su kalitesi ne olur (sözle)? */
+  private waterForecastText(defId: string, x: number, y: number): string {
+    const s = this.game!.state;
+    if (!isSurfacePump(defId) && defId !== 'sewage_outfall') return '';
+    const key = `${defId}|${x},${y}|${s.tick}|${s.buildings.length}`;
+    if (key === this.waterForecastKey) return this.waterForecastCache;
+    this.waterForecastKey = key;
+    const f = forecastPlacement(s, defId, x, y);
+    this.waterForecastCache = !f
+      ? ''
+      : isSurfacePump(defId)
+        ? t(`ctrl.prev.wq.pump.${f.level}`)
+        : f.pumps === 0
+          ? t('ctrl.prev.wq.out.none')
+          : f.dirtyPumps > 0
+            ? t('ctrl.prev.wq.out.dirty', { n: f.dirtyPumps })
+            : t(f.level === 1 ? 'ctrl.prev.wq.out.slight' : 'ctrl.prev.wq.out.safe');
+    return this.waterForecastCache;
+  }
+
+  /** Kirli su çeken pompaya git ve kirlilik katmanını aç. */
+  focusDirtyPump(): void {
+    const s = this.game?.state;
+    const b = s?.buildings.find((o) => o.id === s.waterQuality?.worstPumpId);
+    if (!b) return;
+    this.focusEmergency({ x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 });
+    this.setOverlay('water_pollution');
   }
 
   private validateTransitStop(
@@ -3222,7 +3575,9 @@ export class ModernController {
         reason = transitSegmentReason(seg, stops.length);
       }
     }
-    if (dup) reason = t('ctrl.transit.stopDuplicate');
+    // Dokunmatikte imleç, az önce konan durağın üstünde kalır: bu bir hata değildir
+    const justPlaced = this.touchUi && dup && last.x === snapped.x && last.y === snapped.y;
+    if (dup) reason = justPlaced ? undefined : t('ctrl.transit.stopDuplicate');
     const cursorOk = curCheck.valid && !dup && (stops.length === 0 || cursorPath !== null || closesLoop);
 
     // Kapanış bölümü (hat döngüsü: son durak → ilk durak)
@@ -3243,7 +3598,7 @@ export class ModernController {
       path: placedPath,
       cursorPath: cursorOk ? cursorPath : null,
       closingPath,
-      cursor: g.isCellInBounds(snapped.x, snapped.y) ? snapped : null,
+      cursor: g.isCellInBounds(snapped.x, snapped.y) && !justPlaced ? snapped : null,
       cursorValid: cursorOk,
     });
 
@@ -3272,7 +3627,7 @@ export class ModernController {
     return {
       kind: kind === 'metro' ? 'pipe' : 'power_line',
       cells:
-        g.isCellInBounds(snapped.x, snapped.y) ? [{ x: snapped.x, y: snapped.y, valid: cursorOk, reason }] : [],
+        g.isCellInBounds(snapped.x, snapped.y) && !justPlaced ? [{ x: snapped.x, y: snapped.y, valid: cursorOk, reason }] : [],
       cost: estCost,
       label: hint,
       invalidReason: cursorOk ? undefined : reason,

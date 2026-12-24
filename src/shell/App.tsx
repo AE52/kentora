@@ -4,8 +4,8 @@ import { ctl } from '../controller';
 import { getLang, LANGS, onLangChange, setLang, t } from '../modern/i18n/i18n';
 import { modernCtl } from '../modern/modernController';
 import { modernAssetUrl } from '../modern/render/modernAssets';
-import { ModernGame } from '../modern/sim/modernGame';
 import { ModernApp } from '../modern/ui/ModernApp';
+import { SaveDialog, useSaves } from '../modern/ui/SaveDialog';
 
 function useShell(): void {
   const [, setTick] = useState(0);
@@ -53,7 +53,9 @@ const SKYLINE: readonly { name: string; h: number }[] = [
 function StartScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const hasSave = ModernGame.hasSave();
+  const [savesOpen, setSavesOpen] = useState(false);
+  const newest = useSaves()[0];
+  const hasSave = modernCtl.hasSave();
   const ready = !ctl.bootError;
 
   const onContinue = async () => {
@@ -62,7 +64,7 @@ function StartScreen() {
     setError(null);
     try {
       const ok = await modernCtl.loadSavedCity();
-      if (!ok) setError('shell.saveUnreadable');
+      if (!ok) setError(modernCtl.lastSaveError ?? 'shell.saveUnreadable');
     } catch (err) {
       console.error(err);
       setError('shell.saveLoadError');
@@ -73,6 +75,7 @@ function StartScreen() {
 
   return (
     <div class="kt-screen kt-start">
+      {savesOpen && <SaveDialog mode="menu" onClose={() => setSavesOpen(false)} />}
       <div class="kt-sky" aria-hidden="true" />
       <div class="kt-skyline" aria-hidden="true">
         {SKYLINE.map((b) => (
@@ -101,8 +104,12 @@ function StartScreen() {
           {hasSave && (
             <button class="kt-btn kt-btn-sage" disabled={!ready || busy} onClick={() => void onContinue()}>
               {busy ? t('shell.loading') : t('shell.continue')}
+              {!busy && newest && <small class="kt-btn-sub">{newest.city}</small>}
             </button>
           )}
+          <button class="kt-btn" disabled={!ready || busy} onClick={() => setSavesOpen(true)}>
+            {t('save.titleMenu')}
+          </button>
         </div>
         <p class="kt-note">
           <span class="kt-dot" /> {t('shell.onlineSoon')}

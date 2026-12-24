@@ -196,7 +196,7 @@ const EN: Record<string, string> = {
     'Carries passengers by sea and river and raises land value in waterfront districts.',
   'cat.bld.taxi_depot.name': 'Taxi Stand',
   'cat.bld.taxi_depot.description':
-    'Flexible city transport that improves access to commercial and office areas.',
+    'A fleet of 10 taxis: carries riders where public transport is weak, earns fares and slightly reduces car traffic.',
   'cat.bld.airport_terminal.name': 'Airport Terminal',
   'cat.bld.airport_terminal.description':
     'Regional air gateway. Brings tourism, high commercial income and prestige.',

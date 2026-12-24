@@ -1,0 +1,332 @@
+/* Dokunmatik araç çubuğu + küçük / dokunmatik ekran düzeni.
+   Fareli masaüstünde (geniş pencere) aşağıdaki @media blokları hiç uygulanmaz. */
+
+.modern-root { touch-action: manipulation; }
+.mod-topbar .mod-more-btn, .mod-topbar .mod-date-mini { display: none; }
+
+.tch-bar {
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+.tch-status {
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: rgba(19, 24, 36, 0.92);
+  border: 1px solid var(--mod-line);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: center;
+}
+.tch-status.bad { border-color: var(--mod-danger); color: #ffd1d9; }
+.tch-btns { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.modern-root .tch-bar button {
+  pointer-events: auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 6px 14px;
+  border-radius: 11px;
+  font-size: 14px;
+  font-weight: 700;
+  background: #1c2436;
+  border-color: var(--mod-line-hi);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+.modern-root .tch-bar button:disabled { opacity: 0.4; }
+.modern-root .tch-bar button.tch-ok { background: #238164; border-color: var(--mod-sage); color: #f2fffb; }
+.modern-root .tch-bar button.tch-ok small { margin-left: 7px; font-size: 12px; font-weight: 600; opacity: 0.9; }
+.modern-root .tch-bar button.tch-cancel { background: #5c1f2b; border-color: var(--mod-danger); color: #ffe3e7; }
+.tch-level { display: flex; align-items: center; gap: 4px; }
+.tch-level span { min-width: 30px; text-align: center; font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; text-shadow: 0 1px 4px #000; }
+.modern-root .tch-level button { padding: 6px; }
+
+/* =====================================================================
+   KÜÇÜK EKRAN ve DOKUNMATİK AYGIT
+   ===================================================================== */
+@media (max-width: 900px), (max-height: 500px), (hover: none) and (pointer: coarse) {
+  .modern-root {
+    --sa-l: env(safe-area-inset-left, 0px);
+    --sa-r: env(safe-area-inset-right, 0px);
+    --sa-t: env(safe-area-inset-top, 0px);
+    --sa-b: env(safe-area-inset-bottom, 0px);
+  }
+  .modern-root button { min-height: 40px; min-width: 40px; }
+  .modern-root input[type='range'] { min-height: 40px; }
+  .modern-root input[type='text'], .mod-setup-screen input[type='text'] { min-height: 40px; font-size: 16px; }
+  .modern-root .mod-toggle, .mod-setup-screen .mod-toggle { min-height: 40px; font-size: 13px; }
+  .modern-root .mod-toggle input, .mod-setup-screen .mod-toggle input { width: 20px; height: 20px; }
+
+  /* --- Üst şerit: göstergeler + temel düğmeler; kalanı "⋯" ile açılır --- */
+  .mod-topbar {
+    height: auto;
+    min-height: 48px;
+    flex-wrap: wrap;
+    gap: 4px 6px;
+    padding: calc(4px + var(--sa-t)) calc(6px + var(--sa-r)) 4px calc(6px + var(--sa-l));
+    background: var(--mod-bg-solid);
+    backdrop-filter: none;
+  }
+  .mod-topbar .mod-tb-spacer, .mod-topbar .mod-tb-extra, .mod-topbar .mod-tb-city { display: none; }
+  .mod-topbar .mod-more-btn { display: inline-flex; align-items: center; justify-content: center; }
+  .mod-topbar .mod-date-mini {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    padding: 0 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--mod-sub);
+    font-variant-numeric: tabular-nums;
+  }
+  .mod-tb-metrics { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .mod-tb-metrics::-webkit-scrollbar, .mod-tb-controls::-webkit-scrollbar { display: none; }
+  .mod-metric { min-height: 40px; padding: 0 7px; gap: 4px; flex-shrink: 0; }
+  .mod-metric .mod-metric-sub { display: none; }
+  .mod-tb-controls { gap: 4px; flex-shrink: 1; }
+  .mod-topbar button.mod-icon-btn { height: 40px; justify-content: center; }
+  .mod-topbar .mod-seg button { font-size: 13px; padding: 3px 6px; }
+  .mod-topbar button.mod-menu-btn { font-size: 0; }
+  .mod-topbar button.mod-menu-btn::before { content: '☰'; font-size: 17px; }
+
+  .mod-topbar.more-open .mod-tb-controls { flex-wrap: wrap; }
+  .mod-topbar.more-open .mod-tb-extra { display: inline-flex; align-items: center; }
+  .mod-topbar.more-open .mod-date-pill { display: none; }
+  .mod-topbar.more-open .mod-tb-city { display: flex; order: 5; flex: 1 1 100%; border-right: none; }
+  .mod-topbar.more-open .mod-city-name { max-width: none; }
+
+  .mod-time-pop {
+    position: fixed;
+    top: calc(var(--mod-top-h, 96px) + 6px);
+    right: calc(8px + var(--sa-r));
+    left: auto;
+    width: min(320px, calc(100vw - 16px - var(--sa-l) - var(--sa-r)));
+    max-height: calc(100dvh - var(--mod-top-h, 96px) - 16px);
+    overflow-y: auto;
+    background: var(--mod-bg-solid);
+  }
+  .mod-time-grid button, .modern-root .gfx-modes button { font-size: 13px; }
+  .mod-audio-row { grid-template-columns: 90px minmax(0, 1fr) 44px; font-size: 12.5px; }
+
+  /* --- Bildirim yığını --- */
+  .mod-top-banner-stack { top: calc(var(--mod-top-h, 96px) + 6px); max-width: calc(100vw - 16px); }
+  .modern-root:has(.mod-drawer, .mod-inspector) .mod-top-banner-stack { left: 0; right: 0; max-width: calc(100vw - 16px); }
+  .mod-crisis-strip { flex-wrap: wrap; justify-content: space-between; font-size: 12px; padding: 7px 8px 7px 12px; }
+  .mod-crisis-text { flex: 1 1 200px; }
+  .mod-crisis-actions { flex-wrap: wrap; flex-shrink: 1; }
+  button.mod-crisis-btn { padding: 4px 12px; font-size: 12px; }
+  .mod-starter-guide { font-size: 12px; }
+  .mod-crisis-strip, .mod-starter-guide { position: relative; padding-right: 48px; }
+  /* Tarayıcı parmağın yakınındaki öğeyi hedef sayar: şeridin gövdesi haritaya giden dokunuşları yutmasın */
+  .mod-top-banner-stack, .mod-crisis-strip, .mod-starter-guide, .mod-top-banner-stack .mod-toast { pointer-events: none; }
+  .modern-root :is(.mod-crisis-strip, .mod-starter-guide) button { pointer-events: auto; }
+  .modern-root .mod-crisis-close, .modern-root .mod-starter-close { position: absolute; top: 2px; right: 3px; }
+  /* Olay bildirimleri dar ekranda yan yana sığdığı kadar dizilir; metin kesilmez, alt satıra iner */
+  .mod-em-stack { flex-flow: row wrap; justify-content: center; }
+  button.mod-em-chip.mod-em-chip { font-size: 12px; padding: 4px 12px 4px 10px; border-radius: 20px; }
+  /* Araç seçiliyken harita, çekmece açıkken kapatma düğmesi görünür kalsın; uyarı sonra geri gelir */
+  .modern-root:has(.tch-bar, .mod-drawer, .mod-inspector) :is(.mod-crisis-strip, .mod-starter-guide) { display: none; }
+  .modern-root:has(.tch-bar, .mod-drawer, .mod-inspector) :is(.mod-em-chip.water, .mod-em-stack > :nth-child(n + 2)) { display: none; }
+  .modern-root:has(.mod-drawer, .mod-inspector) .mod-top-banner-stack { z-index: 41; }
+
+  /* --- Alt çubuk: yatay kayar --- */
+  .mod-dock-wrap {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    transform: none;
+    max-width: none;
+    align-items: stretch;
+    gap: 5px;
+  }
+  .tch-bar { align-self: center; padding: 0 8px; }
+  /* Kot düğmeleri araç çubuğunda; klavye kısayolu yazan başlık da gereksiz */
+  .modern-root:has(.tch-bar) .mod-elev-stepper, .modern-root:has(.tch-bar) .mod-elev-label { display: none; }
+  .mod-subtray {
+    max-width: none;
+    margin: 0 calc(6px + var(--sa-r)) 0 calc(6px + var(--sa-l));
+    padding: 5px 6px;
+    background: var(--mod-bg-solid);
+    backdrop-filter: none;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .mod-subtray::-webkit-scrollbar { display: none; }
+  button.mod-submode-btn { font-size: 12.5px; padding: 4px 10px; }
+  button.mod-elev-step { width: 40px; font-size: 13px; }
+  button.mod-item-card { min-width: 142px; min-height: 52px; }
+  .mod-item-name { font-size: 12px; }
+  .mod-item-meta, .mod-item-sub { font-size: 11px; }
+
+  .mod-dock {
+    height: auto;
+    display: grid;
+    grid-template-columns: auto auto minmax(0, auto);
+    justify-content: start;
+    gap: 5px;
+    padding: 5px calc(6px + var(--sa-r)) calc(5px + var(--sa-b)) calc(6px + var(--sa-l));
+    border-radius: 0;
+    border-width: 1px 0 0;
+    background: var(--mod-bg-solid);
+    backdrop-filter: none;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .mod-dock::-webkit-scrollbar { display: none; }
+  .mod-cat-tabs { order: -1; }
+  .mod-dock-left { border-right: none; padding-right: 0; gap: 6px; }
+  .mod-quick-btns { display: flex; gap: 4px; }
+  button.mod-qbtn { width: 42px; height: 44px; font-size: 16px; }
+  button.mod-cat-btn { width: 62px; height: 52px; flex-shrink: 0; }
+  button.mod-cat-btn span { font-size: 11px; }
+  .mod-dock-right { border-left: none; padding-left: 0; }
+  button.mod-overlay-btn { height: 52px; min-width: 74px; }
+
+  .mod-overlay-pop {
+    position: fixed;
+    left: calc(8px + var(--sa-l));
+    right: calc(8px + var(--sa-r));
+    bottom: calc(var(--mod-dock-h, 120px) + 6px);
+    width: auto;
+    max-width: 460px;
+    margin-left: auto;
+    max-height: calc(100dvh - var(--mod-dock-h, 120px) - var(--mod-top-h, 96px) - 20px);
+    overflow-y: auto;
+    background: var(--mod-bg-solid);
+  }
+  button.mod-ov-item { font-size: 12px; }
+
+  /* Önizleme bilgisi ve hat düğmeleri dokunmatikte araç çubuğundadır */
+  .mod-preview-chip, .mod-preview-chip.expanded {
+    bottom: calc(var(--mod-dock-h, 120px) + 6px);
+    max-width: calc(100vw - 16px);
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .modern-root.touch-ui .mod-preview-chip { display: none; }
+  .mod-transit-bar-actions { flex-wrap: wrap; justify-content: center; }
+  button.mod-mini-pill-btn { padding: 4px 14px; font-size: 13px; }
+
+  .mod-legend-chip, .mod-legend-chip.with-subtray {
+    bottom: calc(var(--mod-dock-h, 120px) + 6px);
+    right: calc(6px + var(--sa-r));
+    width: 178px;
+    padding: 4px 8px 7px;
+  }
+  .modern-root .mod-legend-chip .mod-close-btn { width: 40px !important; height: 40px !important; margin: -4px -8px -4px 0; }
+  .modern-root.touch-ui:has(.tch-bar) .mod-legend-chip { display: none; }
+  .gfx-fps { bottom: calc(var(--mod-dock-h, 120px) + 6px); left: calc(8px + var(--sa-l)); }
+
+  /* --- Çekmeceler ve kartlar: alt sayfa --- */
+  .mod-drawer, .mod-drawer.mod-drawer-wide, .mod-inspector {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-height: min(64dvh, 620px);
+    border-radius: 16px 16px 0 0;
+    border-width: 1px 0 0;
+    padding-bottom: var(--sa-b);
+    background: var(--mod-bg-solid);
+    backdrop-filter: none;
+    z-index: 42;
+    display: flex;
+    flex-direction: column;
+  }
+  .mod-insp-body, .mod-drawer-body { overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+  .mod-card-head { padding: 6px 8px 6px 14px; }
+  button.mod-close-btn { width: 40px; height: 40px; font-size: 16px; }
+  button.mod-mini-btn, .mod-line-veh .mod-mini-btn { width: 40px; height: 40px; font-size: 14px; }
+  .mod-slider-row { grid-template-columns: minmax(96px, 34%) 1fr 48px; font-size: 13px; }
+  .mod-follow-card, .mod-follow-card.with-subtray, .mod-follow-card.with-drawer {
+    left: calc(8px + var(--sa-l));
+    bottom: calc(var(--mod-dock-h, 120px) + 6px);
+    width: min(300px, calc(100vw - 16px));
+  }
+
+  /* --- Fotoğraf modu ve harita düzenleyici --- */
+  .mod-photo-bar {
+    top: auto;
+    bottom: calc(8px + var(--sa-b));
+    left: calc(8px + var(--sa-l));
+    right: calc(8px + var(--sa-r));
+    border-radius: 14px;
+    justify-content: center;
+  }
+  .mod-photo-sep { display: none; }
+  button.mod-photo-chip, button.mod-photo-save, button.mod-photo-exit { font-size: 12.5px; padding: 3px 12px; }
+  .mod-editor-bar { padding: calc(5px + var(--sa-t)) calc(6px + var(--sa-r)) 5px calc(6px + var(--sa-l)); gap: 5px; background: var(--mod-bg-solid); backdrop-filter: none; }
+  .mod-editor-tools { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; max-width: 100%; }
+  .mod-editor-tools > * { flex-shrink: 0; }
+  .mod-editor-actions { flex-wrap: nowrap; }
+  .mod-editor-bar input.mod-editor-name { height: 40px; width: 150px; }
+  button.mod-editor-act-btn { height: 40px; }
+  .mod-editor-touch { position: fixed; left: 0; right: 0; bottom: calc(10px + var(--sa-b)); display: flex; justify-content: center; }
+
+  /* --- Kurulum ekranı --- */
+  .mod-setup-screen { padding: calc(8px + env(safe-area-inset-top, 0px)) calc(8px + env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px)); align-items: flex-start; }
+  .mod-setup-panel { padding: 14px; max-height: none; }
+  .mod-setup-screen button { min-height: 40px; min-width: 40px; }
+  .mod-setup-head-actions { flex-wrap: wrap; }
+  .mod-setup-logo { flex-shrink: 0; }
+  .mod-setup-foot .mod-launch-btn { flex: 1 1 220px; }
+}
+
+/* Dar (dikey) telefon: üst şerit ve alt çubuk ikişer satır */
+@media (max-width: 700px) {
+  .mod-tb-metrics { flex: 1 1 100%; }
+  .mod-tb-controls { flex: 1 1 100%; justify-content: space-between; }
+  .mod-topbar.more-open .mod-tb-controls { justify-content: flex-start; }
+  .mod-dock {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'quick overlay' 'cats cats';
+    justify-content: stretch;
+    overflow: visible;
+  }
+  .mod-cat-tabs { grid-area: cats; order: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .mod-dock-left { grid-area: quick; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+  .mod-cat-tabs::-webkit-scrollbar, .mod-dock-left::-webkit-scrollbar { display: none; }
+  .mod-dock-right { grid-area: overlay; }
+  button.mod-overlay-btn { height: 46px; }
+  button.mod-overlay-btn img { width: 20px; height: 20px; }
+}
+
+/* Alçak (yatay) telefon: harita yüksekliği korunur, paneller yanda açılır */
+@media (max-height: 500px) and (min-width: 701px) {
+  .mod-submodes { flex-direction: row; align-items: center; }
+  .mod-elev-modes .mod-elev-label, .mod-submodes .mod-section-label { display: none; }
+  button.mod-item-card { min-height: 44px; padding: 3px 8px; }
+  .mod-item-card .mod-item-sub { display: none; }
+  .tch-bar { flex-direction: row; }
+  .mod-crisis-strip { font-size: 11.5px; padding-top: 4px; padding-bottom: 4px; }
+  .tch-status { max-width: 300px; }
+  .tch-btns { flex-wrap: nowrap; }
+  button.mod-cat-btn, button.mod-overlay-btn { height: 46px; }
+  button.mod-cat-btn img, .mod-cat-emoji, button.mod-overlay-btn img { width: 22px; height: 22px; }
+  .mod-cat-emoji { font-size: 16px; line-height: 22px; }
+  button.mod-qbtn { height: 42px; }
+  .mod-drawer, .mod-drawer.mod-drawer-wide, .mod-inspector {
+    top: var(--mod-top-h, 48px);
+    width: min(400px, 62vw);
+    max-height: none;
+    border-radius: 0 14px 0 0;
+    border-width: 1px 1px 0 0;
+    padding-left: var(--sa-l);
+  }
+  .mod-drawer, .mod-drawer.mod-drawer-wide { right: auto; }
+  .mod-inspector { left: auto; border-radius: 14px 0 0 0; border-width: 1px 0 0 1px; padding-left: 0; padding-right: var(--sa-r); }
+  /* Olay bildirimleri kısa ekranda tek satıra sığsın, harita görünsün */
+  .mod-top-banner-stack { flex-flow: row wrap; justify-content: center; }
+  .mod-em-stack { flex-shrink: 0; }
+  button.mod-em-chip.mod-em-chip { font-size: 11px; gap: 6px; padding: 4px 10px 4px 8px; }
+  .mod-em-chip.water .mod-em-status, .mod-em-chip .mod-em-go { display: none; }
+  /* Bildirimler açık panelin üstüne (kapatma düğmesine) binmez, boş yarıda durur */
+  .modern-root:has(.mod-drawer) .mod-top-banner-stack { left: calc(min(400px, 62vw) + 8px); right: 8px; max-width: calc(100vw - min(400px, 62vw) - 16px); }
+  .modern-root:has(.mod-inspector) .mod-top-banner-stack { left: 8px; right: calc(min(400px, 62vw) + 8px); max-width: calc(100vw - min(400px, 62vw) - 16px); }
+}

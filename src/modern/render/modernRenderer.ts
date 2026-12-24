@@ -12,7 +12,6 @@ import {
   ROAD_CODE_TO_TYPE,
   ROAD_TYPE_TO_CODE,
   TERRAIN_FOREST,
-  TERRAIN_GRASS,
   TERRAIN_ROCK,
   TERRAIN_SAND,
   TERRAIN_WATER,
@@ -31,6 +30,10 @@ import {
   pickModernBuildingSprite,
 } from './modernAssets';
 import { ModernCamera, type ModernWorldBounds } from './modernCamera';
+import { ModernEmergencyView, scorchTint } from './modernEmergencies';
+import { ensureLiveryTextures } from './modernVehicleLivery';
+import { isTaxiDepotActive, sampleTaxiTrip, type TaxiTrip } from '../sim/taxi';
+import { catText } from '../i18n/catalogText';
 import {
   FacadeOccluders,
   classifyWindowUse,
@@ -49,6 +52,7 @@ import {
   type LampSpot,
   type NightLightingTextures,
 } from './modernLighting';
+import { QUALITY_PROFILES, renderResolution, type QualityProfile } from './quality';
 import {
   ModernTransitView,
   TRANSIT_SPEED,
@@ -62,6 +66,7 @@ import {
   type TransitRouteGeom,
 } from './modernTransit';
 import type { IModernRenderer, ModernFollowedVehicle, ModernPreviewState } from './modernRenderTypes';
+import { RailMaskCache, TREE_CROWNS, forestLayerHash, planForestTrees } from './forestPlacement';
 import { fmtNum, onLangChange, t } from '../i18n/i18n';
 import { transitLineName as transitLineDisplayName, tripPlaceText } from '../i18n/simText';
 import {
@@ -76,7 +81,6 @@ import {
   isElevatedRoadCode,
   roadCodeOnLayer,
   roadElevCodeOnLayer,
-  roadElevLiftPx,
   roadLayerOnAxis,
   roadLayerLinkedNeighborCode,
   roadMainLinkedNeighborCode,
@@ -89,31 +93,41 @@ import {
   ROAD_MAX_LIFT_PX,
   drawBridgeTrussEdge,
   drawPierFoam,
-  neighborRoadLiftPx,
   roadLevelTint,
   terrainLiftPx,
   vehicleRoadLift,
   type VehicleLiftResult,
 } from './modernElevated';
 import {
-  TRAFFIC_BOX_HALF,
   TRAFFIC_DECEL,
   TRAFFIC_DIR_DX,
   TRAFFIC_DIR_DY,
   TRAFFIC_MIN_GAP,
-  TRAFFIC_STOP_DIST,
   TRAFFIC_TURN_RADIUS,
   TrafficPlanner,
   createTrafficPlanOutput,
+  fillTrafficAhead,
   stepTrafficSpeed,
+  trafficAdvanceT,
+  trafficArrived,
   trafficDirOf,
+  trafficEndT,
+  trafficRoundaboutPose,
   trafficSignalAxis,
+  trafficSpawnClear,
+  trafficSpawnMaxT,
   trafficVehiclePose,
   type TrafficPlanAgent,
   type TrafficPlanWorld,
   type TrafficPose,
   type TrafficSpeedStep,
 } from './vehicleTraffic';
+import { ROUNDABOUT_ZONE } from './roundaboutTraffic';
+import { drawRoundaboutMarkings } from './roundaboutMarkings';
+import { planTrafficDetour } from './trafficDetour';
+import { planTaxiDetour } from './taxiDetour';
+import { deckField, groundArmLift, plannedDeckZ, wireUnderDeck } from './deckProfile';
+import { roundaboutCells } from './transitRoundabout';
 
 // --- 2:1 İzometrik Sabitler & Chunk Düzeni ---
 const TW = 64;
@@ -188,8 +202,11 @@ interface AlertMeta {
 }
 
 const ALERT_META: Record<ModernAlertKind, AlertMeta> = {
+  fire: { kind: 'fire', priority: -2, critical: true, ringHex: '#ff5a2e', glyphHex: '#ffb03a' },
+  crime: { kind: 'crime', priority: -1, critical: true, ringHex: '#4d8ef5', glyphHex: '#cfe0ff' },
   no_power: { kind: 'no_power', priority: 1, critical: true, ringHex: '#f5b942', glyphHex: '#ffd166' },
   no_water: { kind: 'no_water', priority: 2, critical: true, ringHex: '#38bdf8', glyphHex: '#67e8f9' },
+  dirty_water: { kind: 'dirty_water', priority: 2.5, critical: true, ringHex: '#a3b13a', glyphHex: '#c9d65a' },
   no_sewage: { kind: 'no_sewage', priority: 3, critical: true, ringHex: '#e68a3e', glyphHex: '#fb923c' },
   no_road: { kind: 'no_road', priority: 4, critical: true, ringHex: '#f05a5a', glyphHex: '#fb7185' },
   garbage: { kind: 'garbage', priority: 5, critical: false, ringHex: '#f59e0b', glyphHex: '#fbbf24' },
@@ -202,8 +219,11 @@ const ALERT_META: Record<ModernAlertKind, AlertMeta> = {
 };
 
 const ALL_ALERT_KINDS: readonly ModernAlertKind[] = [
+  'fire',
+  'crime',
   'no_power',
   'no_water',
+  'dirty_water',
   'no_sewage',
   'no_road',
   'garbage',
@@ -294,11 +314,20 @@ interface RuntimeStateExt {
   activeDisaster?: RuntimeDisaster | null;
 }
 
-type VehicleKind = 'car' | 'bus' | 'truck' | 'firetruck' | 'ambulance' | 'tram';
+type VehicleKind = 'car' | 'bus' | 'truck' | 'firetruck' | 'ambulance' | 'tram' | 'taxi';
+
+/** Taksinin seferi: hangi durağa bağlı ve rotanın neresinde yolcu biner/iner. */
+interface TaxiDuty {
+  depotId: number;
+  pickupIdx: number;
+  dropIdx: number;
+}
 type VehicleDir = 'ne' | 'se' | 'sw' | 'nw';
 
 interface VehicleAgent {
   id: number;
+  /** Tanımlıysa araç taksidir (durak → yolcu → hedef → durak). */
+  taxi?: TaxiDuty;
   kind: VehicleKind;
   gx: number;
   gy: number;
@@ -351,8 +380,8 @@ interface VehicleAgent {
   fadeIn: number;
   /** >0 ise solarak kayboluyor (1→0), 0 normal. */
   fadeOut: number;
-  /** Nominal hızın çok altında geçen süre (uzun kuyruk kaybolması). */
-  slowTime: number;
+  /** Çıkışı dolu kavşakta yeniden dolaşım denemesine kalan süre (sn). */
+  detourIn: number;
   chainTried: boolean;
 }
 
@@ -442,6 +471,8 @@ interface ChunkSlot {
   roadHash: number;
   hasRoad: boolean;
   forestC: Container;
+  /** Yüksek tabliyenin arkasında kalan ağaçlar (yol katmanının altında çizilir). */
+  forestBackC: Container;
   forestBuilt: boolean;
   forestHash: number;
   hasForest: boolean;
@@ -698,6 +729,8 @@ function isoX(gx: number, gy: number): number {
 function isoY(gx: number, gy: number): number {
   return (gx + gy) * HALF_H - terrainField.zAt(gx, gy);
 }
+
+const groundIsoY = isoY;
 
 function flatIsoY(gx: number, gy: number): number {
   return (gx + gy) * HALF_H;
@@ -1575,6 +1608,54 @@ function getSharedAlertTextures(): Map<ModernAlertKind, Texture> {
     ctx.lineJoin = 'round';
 
     switch (kind) {
+      case 'fire': {
+        // Alev: dış dil + iç çekirdek
+        ctx.beginPath();
+        ctx.moveTo(cx + 1, cy - 14);
+        ctx.bezierCurveTo(cx + 3, cy - 6, cx + 12, cy - 2, cx + 9, cy + 7);
+        ctx.quadraticCurveTo(cx + 6, cy + 13, cx, cy + 13);
+        ctx.quadraticCurveTo(cx - 8, cy + 13, cx - 9.5, cy + 5);
+        ctx.bezierCurveTo(cx - 10, cy - 1, cx - 5, cy - 3, cx - 5.5, cy - 8);
+        ctx.bezierCurveTo(cx - 2, cy - 6, cx - 1, cy - 9, cx + 1, cy - 14);
+        ctx.closePath();
+        ctx.fillStyle = '#ff6a2a';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(cx + 0.5, cy - 3);
+        ctx.bezierCurveTo(cx + 6, cy + 3, cx + 5, cy + 11, cx, cy + 11);
+        ctx.bezierCurveTo(cx - 5.5, cy + 11, cx - 5, cy + 4, cx + 0.5, cy - 3);
+        ctx.closePath();
+        ctx.fillStyle = '#ffe07a';
+        ctx.fill();
+        break;
+      }
+      case 'crime': {
+        // Tepe lambası: mavi/kırmızı kubbe + ışınlar
+        ctx.beginPath();
+        ctx.arc(cx, cy + 5, 8.5, Math.PI, Math.PI * 1.5);
+        ctx.lineTo(cx, cy + 5);
+        ctx.closePath();
+        ctx.fillStyle = '#4d9bff';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(cx, cy + 5, 8.5, Math.PI * 1.5, Math.PI * 2);
+        ctx.lineTo(cx, cy + 5);
+        ctx.closePath();
+        ctx.fillStyle = '#ff5266';
+        ctx.fill();
+        ctx.fillStyle = meta.glyphHex;
+        ctx.fillRect(cx - 11, cy + 6.5, 22, 4);
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - 7);
+        ctx.lineTo(cx, cy - 13);
+        ctx.moveTo(cx - 7.5, cy - 4.5);
+        ctx.lineTo(cx - 11.5, cy - 9);
+        ctx.moveTo(cx + 7.5, cy - 4.5);
+        ctx.lineTo(cx + 11.5, cy - 9);
+        ctx.stroke();
+        break;
+      }
       case 'no_power': {
         // Parlak kehribar şimşek (⚡ poligonu)
         ctx.beginPath();
@@ -1600,6 +1681,26 @@ function getSharedAlertTextures(): Map<ModernAlertKind, Texture> {
         ctx.arc(cx - 3, cy + 4, 2.2, 0, Math.PI * 2);
         ctx.fillStyle = '#e0faff';
         ctx.fill();
+        break;
+      }
+      case 'dirty_water': {
+        // Bulanık yeşil damla + üç leke
+        ctx.beginPath();
+        ctx.moveTo(cx, cy - 13);
+        ctx.bezierCurveTo(cx + 10, cy - 1, cx + 10, cy + 10, cx, cy + 12);
+        ctx.bezierCurveTo(cx - 10, cy + 10, cx - 10, cy - 1, cx, cy - 13);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#4a4a12';
+        for (const [dx, dy, r] of [
+          [-3, 3, 2.4],
+          [3, 0, 1.8],
+          [2, 7, 2.1],
+        ]) {
+          ctx.beginPath();
+          ctx.arc(cx + dx, cy + dy, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
         break;
       }
       case 'no_sewage': {
@@ -1810,6 +1911,8 @@ export class ModernRenderer implements IModernRenderer {
   private readonly roadLayer = new Container();
   private readonly wetRoadSheenLayer = new Graphics();
   private readonly forestLayer = new Container();
+  private readonly forestBackLayer = new Container();
+  private readonly railMask = new RailMaskCache();
   private readonly transitLayer = new Graphics();
   private readonly transitView = new ModernTransitView();
   private transitSigTimer = 0;
@@ -1821,6 +1924,25 @@ export class ModernRenderer implements IModernRenderer {
   private readonly followRingLayer = new Graphics();
   private readonly pedestrianLayer = new Container();
   private readonly vehiclesLayer = new Container();
+  private readonly emergencyView = new ModernEmergencyView(
+    {
+      isoX,
+      isoY,
+      laneDist: (code) => this.vehicleLaneDist(code, 0),
+      isRoundabout: (cell) => this.trafficWorld.isRoundabout?.(cell) ?? false,
+      roadLift: (a, b, tt, gx, gy, out) => {
+        vehicleRoadLift(this.game.state.grid, a, b, tt, out, gx, gy);
+      },
+      buildingHeight: (id) => this.buildingSprites.get(id)?.renderH ?? 40,
+      alertTexture: (kind) => getSharedAlertTextures().get(kind),
+    },
+    this.vehiclesLayer,
+  );
+  /** Su kirliliği katmanı için kimlik → bina tablosu (günde bir tazelenir). */
+  private readonly wqBuildings = new Map<number, ModernBuilding>();
+  private wqMapTick = -1;
+  /** Gün içi kesir (0..1): olay ekipleri iki sim günü arasında akıcı ilerler. */
+  private dayFraction = 0;
   private readonly objectsLayer = new Container();
   private readonly constructionLayer = new Graphics();
   private readonly wireLayer = new Graphics();
@@ -1978,6 +2100,7 @@ export class ModernRenderer implements IModernRenderer {
   private trafficPlanOut = createTrafficPlanOutput(96);
   private readonly trafficPose: TrafficPose = { x: 0, y: 0, hx: 1, hy: 0 };
   private readonly trafficStep: TrafficSpeedStep = { speed: 0, advance: 0 };
+  private readonly trafficRingLeg = { id: 0, from: 0, to: 0, dir: 0, nextDir: -1, prevDir: -1, slot: 0, nextSlot: 0, t: 0 };
   private trafficClock = 0;
   private junctionMask: Uint8Array | null = null;
   private junctionMaskHash = -1;
@@ -2004,6 +2127,8 @@ export class ModernRenderer implements IModernRenderer {
   private waterTimer = 0;
   private alertTimer = 0;
   private fpsSmoothed = 60;
+  private quality: QualityProfile = QUALITY_PROFILES.high;
+  private baseResolution = 0;
 
   constructor(app: Application, game: ModernGame) {
     this.app = app;
@@ -2060,6 +2185,7 @@ export class ModernRenderer implements IModernRenderer {
       this.waterAnimLayer,
       this.districtLayer,
       this.zoneLayer,
+      this.forestBackLayer,
       this.roadLayer,
       this.wetRoadSheenLayer,
       this.forestLayer,
@@ -2069,6 +2195,7 @@ export class ModernRenderer implements IModernRenderer {
       this.undergroundVeilLayer,
       this.pipeLayer,
       this.shadowLayer,
+      this.emergencyView.groundLayer,
       this.followRingLayer,
       this.pedestrianLayer,
       this.vehiclesLayer,
@@ -2078,6 +2205,8 @@ export class ModernRenderer implements IModernRenderer {
       this.transitView.routeLayer,
       this.staticNightLightsLayer,
       this.vehicleLightsLayer,
+      this.emergencyView.fxLayer,
+      this.emergencyView.glowLayer,
       this.districtLabelLayer,
       this.tileBorderLayer,
       this.tileLabelLayer,
@@ -2086,6 +2215,7 @@ export class ModernRenderer implements IModernRenderer {
       this.previewGhostSprite,
       this.previewPill,
       this.alertLayer,
+      this.emergencyView.badgeLayer,
     );
     this.atmoVignette.visible = false;
     this.atmoHorizon.visible = false;
@@ -2139,6 +2269,10 @@ export class ModernRenderer implements IModernRenderer {
     this.langUnsub?.();
     this.langUnsub = null;
     this.followedVehicleId = null;
+    if (this.baseResolution > 0) {
+      this.app.renderer.resize(this.app.screen.width, this.app.screen.height, this.baseResolution);
+      this.baseResolution = 0;
+    }
     this.camera.unmount();
     this.root.position.set(0, 0);
     if (this.root.parent) {
@@ -2152,6 +2286,7 @@ export class ModernRenderer implements IModernRenderer {
     this.followRingLayer.visible = false;
     this.clearVehicles();
     this.clearTransitVehicles();
+    this.emergencyView.clear();
     this.clearPedestrians();
     this.clearBuildingSprites();
     this.clearShadowPool();
@@ -2174,6 +2309,7 @@ export class ModernRenderer implements IModernRenderer {
       this.lastQuakeKey = '';
       this.lastAtmosphereKey = '';
       this.resetStaticLayerSignatures();
+      this.railMask.reset();
       this.cachedTrips = [];
       this.tripPoolCursor = 0;
       this.lastTripRoadCount = -1;
@@ -2182,6 +2318,7 @@ export class ModernRenderer implements IModernRenderer {
       this.dirtyTrips = true;
       this.clearVehicles();
       this.clearTransitVehicles();
+      this.emergencyView.clear();
       this.clearPedestrians();
       this.clearBuildingSprites();
       this.clearShadowPool();
@@ -2201,6 +2338,24 @@ export class ModernRenderer implements IModernRenderer {
     if (this.mounted && mapChanged) {
       this.primeInitialFrame();
     }
+  }
+
+  /** Grafik kalitesi: çözünürlük ve görsel yoğunluk hemen uygulanır (simülasyona dokunmaz). */
+  setQuality(profile: QualityProfile): void {
+    const rend = this.app.renderer;
+    if (this.baseResolution === 0) this.baseResolution = rend.resolution;
+    const res = renderResolution(profile.level, window.devicePixelRatio || 1);
+    if (Math.abs(rend.resolution - res) > 0.001) rend.resize(this.app.screen.width, this.app.screen.height, res);
+    if (this.quality === profile) return;
+    this.quality = profile;
+    this.emergencyView.fxScale = profile.effects;
+    this.emergencyView.fullGlow = profile.glow;
+    this.taxiSyncTimer = 0;
+    this.taxiTrim = true;
+    this.lastShadowSig = '';
+    this.lastNightSig = '';
+    this.dirtyBuildings = true;
+    this.dirtyNightLights = true;
   }
 
   setOverlay(overlay: ModernOverlay): void {
@@ -2338,6 +2493,7 @@ export class ModernRenderer implements IModernRenderer {
     this.zoneLayer.tint = groundTint;
     this.roadLayer.tint = multiplyColor(this.weatherRoadTint, grade);
     this.forestLayer.tint = multiplyColor(this.weatherForestTint, obj);
+    this.forestBackLayer.tint = this.forestLayer.tint;
     this.waterAnimLayer.tint = grade;
     this.wetRoadSheenLayer.tint = grade;
     this.pedestrianLayer.tint = obj;
@@ -2388,6 +2544,10 @@ export class ModernRenderer implements IModernRenderer {
     this.weatherPreview = next;
     this.lastAtmosphereKey = '';
     this.syncAtmosphereState();
+  }
+
+  get touchCamera(): Pick<ModernCamera, 'panBy' | 'pinchBy' | 'fling'> {
+    return this.camera;
   }
 
   pickVehicleAtScreen(clientX: number, clientY: number): ModernFollowedVehicle | null {
@@ -2554,6 +2714,10 @@ export class ModernRenderer implements IModernRenderer {
     }
   }
 
+  setDayFraction(f: number): void {
+    this.dayFraction = clamp(f, 0, 1);
+  }
+
   getFps(): number {
     return Math.round(this.fpsSmoothed);
   }
@@ -2563,6 +2727,8 @@ export class ModernRenderer implements IModernRenderer {
   private primeInitialFrame(): void {
     if (!this.mounted) return;
     this.syncTerrainField();
+    this.rebuildRoadCellCache();
+    this.syncDeckField();
     this.cachedVisBounds = this.camera.getVisibleWorldBounds(180);
     this.cachedVisGrid = this.computeVisibleGridRect(this.cachedVisBounds);
     this.lastCameraVersion = this.camera.getTransformVersion();
@@ -2589,6 +2755,7 @@ export class ModernRenderer implements IModernRenderer {
       c.zoneG.visible = vis && c.hasZone;
       c.roadSprite.visible = vis && c.hasRoad;
       c.forestC.visible = vis && c.hasForest;
+      c.forestBackC.visible = c.forestC.visible;
       c.overlayG.visible = false;
       c.pipeG.visible = false;
       if (vis) {
@@ -2631,6 +2798,7 @@ export class ModernRenderer implements IModernRenderer {
         c.forestBuilt = true;
       }
       c.forestC.visible = c.hasForest;
+      c.forestBackC.visible = c.forestC.visible;
     }
     this.hasVisibleWater = anyWater;
 
@@ -2709,6 +2877,8 @@ export class ModernRenderer implements IModernRenderer {
     if (this.checkTerrainHashes || this.dirtyTerrain || this.terrainFieldDirty) {
       this.terrainFieldDirty = false;
       this.syncTerrainField();
+      this.rebuildRoadCellCache();
+      this.syncDeckField();
     }
 
     const camVer = this.camera.getTransformVersion();
@@ -2801,6 +2971,15 @@ export class ModernRenderer implements IModernRenderer {
     }
     this.updateVehicles(dt, visBounds);
     this.updateTransitVehicles(dt, visBounds);
+    this.emergencyView.update(
+      dt,
+      this.game.state,
+      this.game.state.tick + this.dayFraction,
+      visBounds,
+      this.isPipeViewActive(),
+      this.camera.getZoom(),
+      this.effectiveBuildingTint,
+    );
     this.updatePedestrians(dt, visBounds);
     this.updateFollowedVehicleCamera(dt);
 
@@ -2863,6 +3042,7 @@ export class ModernRenderer implements IModernRenderer {
       c.zoneG.destroy();
       c.roadSprite.destroy();
       c.forestC.destroy({ children: true });
+      c.forestBackC.destroy({ children: true });
       c.overlayG.destroy();
       c.pipeG.destroy();
     }
@@ -2872,6 +3052,7 @@ export class ModernRenderer implements IModernRenderer {
     this.zoneLayer.removeChildren();
     this.roadLayer.removeChildren();
     this.forestLayer.removeChildren();
+    this.forestBackLayer.removeChildren();
     this.overlayLayer.removeChildren();
     this.pipeLayer.removeChildren();
 
@@ -2911,6 +3092,8 @@ export class ModernRenderer implements IModernRenderer {
 
         const forestC = new Container();
         forestC.visible = false;
+        const forestBackC = new Container();
+        forestBackC.visible = false;
         const overlayG = new Graphics();
         overlayG.visible = false;
         const pipeG = new Graphics();
@@ -2918,6 +3101,7 @@ export class ModernRenderer implements IModernRenderer {
 
         this.zoneLayer.addChild(zoneG);
         this.forestLayer.addChild(forestC);
+        this.forestBackLayer.addChild(forestBackC);
         this.overlayLayer.addChild(overlayG);
         this.pipeLayer.addChild(pipeG);
 
@@ -2949,6 +3133,7 @@ export class ModernRenderer implements IModernRenderer {
           roadHash: 0,
           hasRoad: false,
           forestC,
+          forestBackC,
           forestBuilt: false,
           forestHash: 0,
           hasForest: false,
@@ -2977,6 +3162,7 @@ export class ModernRenderer implements IModernRenderer {
 
   private computeChunkBounds(x0: number, y0: number, x1: number, y1: number, out: ModernWorldBounds): void {
     const rz = terrainField.rangeZ(x0, y0, x1, y1);
+    rz.max = Math.max(rz.max, deckField.maxZ(this.game.state.grid, x0, y0, x1, y1) - ROAD_MAX_LIFT_PX);
     out.minX = isoX(x0, y1) - TW;
     out.minY = flatIsoY(x0, y0) - TH - ROAD_MAX_LIFT_PX - 16 - Math.max(0, rz.max);
     out.maxX = isoX(x1, y0) + TW;
@@ -3000,6 +3186,20 @@ export class ModernRenderer implements IModernRenderer {
     // Kabartma değişti: kamera önbelleğini geçersiz kıl (görünür ızgara dikdörtgeni yeniden hesaplanır)
     this.lastCameraVersion = -1;
     return true;
+  }
+
+  /** Viyadük/köprü tabliyelerinin mutlak yüksekliğini yol ağı ve kabartmayla senkronlar. */
+  private syncDeckField(): void {
+    if (!deckField.sync(this.game.state.grid, `${this.lastRoadGridHash}:${terrainField.signature}`)) return;
+    for (let i = 0; i < this.chunks.length; i++) {
+      const c = this.chunks[i];
+      this.computeChunkBounds(c.x0, c.y0, c.x1, c.y1, c.bounds);
+      c.checkLayersNeeded = true;
+    }
+    this.lastCameraVersion = -1;
+    this.lastNightSig = '';
+    this.dirtyWires = true;
+    this.dirtyTransit = true;
   }
 
   /** Haritanın ön kenarlarında (güney-batı ve güney-doğu) toprak/kaya kesit etekleri. */
@@ -3140,11 +3340,9 @@ export class ModernRenderer implements IModernRenderer {
   ): { road: number; zone: number; forest: number; pipe: number } {
     const grid = this.game.state.grid;
     const { w, h, road, roadDir, terrain, zone, occ, pipe, watered, sewaged } = grid;
-    const powerLine = (grid as unknown as { powerLine?: Uint8Array }).powerLine;
     const roadElev = getGridRoadElev(grid);
 
     let hZone = 2166136261;
-    let hForest = 2166136261;
     let hPipe = 2166136261;
 
     for (let y = c.y0; y < c.y1; y++) {
@@ -3155,14 +3353,8 @@ export class ModernRenderer implements IModernRenderer {
         const elev = rc > 0 && roadElev ? roadElev[idx] & 7 : 0;
         const zc = zone[idx];
         const hasOcc = occ[idx] >= 0 ? 1 : 0;
-        const tc = terrain[idx];
-        const pl = powerLine ? powerLine[idx] : 0;
 
         hZone = Math.imul(hZone ^ ((zc << 2) | (hasOcc << 1) | (rc > 0 ? 1 : 0)), 16777619);
-        hForest = Math.imul(
-          hForest ^ ((tc << 8) | (elev << 4) | (pl << 3) | (zc > 0 ? 4 : 0) | (hasOcc << 1) | (rc > 0 ? 1 : 0)),
-          16777619,
-        );
         if (includePipe) {
           const isTunnel = rc > 0 && elev === 2 ? 1 : 0;
           hPipe = Math.imul(
@@ -3199,10 +3391,12 @@ export class ModernRenderer implements IModernRenderer {
       }
     }
 
+    // Tabliye yüksekliği uzaktaki rampaya da bağlıdır
+    const hDeck = deckField.regionHash(grid, c.x0 - 1, c.y0 - 1, c.x1 + 1, c.y1 + 1);
     return {
-      road: hRoad >>> 0,
+      road: (hRoad ^ hDeck) >>> 0,
       zone: hZone >>> 0,
-      forest: hForest >>> 0,
+      forest: forestLayerHash(grid, this.railMask.get(this.game.state), c.x0, c.y0, c.x1, c.y1) ^ hDeck,
       pipe: hPipe >>> 0,
     };
   }
@@ -3247,6 +3441,7 @@ export class ModernRenderer implements IModernRenderer {
         c.zoneG.visible = vis && c.hasZone;
         c.roadSprite.visible = vis && c.hasRoad;
         c.forestC.visible = vis && c.hasForest;
+        c.forestBackC.visible = c.forestC.visible;
       }
       c.overlayG.visible = vis && showOverlay && c.hasOverlay;
       c.pipeG.visible = vis && showPipes && c.hasPipe;
@@ -3317,6 +3512,7 @@ export class ModernRenderer implements IModernRenderer {
         c.forestBuilt = true;
       }
       c.forestC.visible = c.hasForest;
+      c.forestBackC.visible = c.forestC.visible;
       if (showOverlay && !c.overlayBuilt) {
         this.buildOverlayChunk(c);
         c.overlayBuilt = true;
@@ -3755,88 +3951,35 @@ export class ModernRenderer implements IModernRenderer {
       oldChildren[i].destroy();
     }
 
+    const backOld = c.forestBackC.removeChildren();
+    for (let i = 0; i < backOld.length; i++) backOld[i].destroy();
+
     const grid = this.game.state.grid;
-    const { w, h, terrain, road, occ, zone } = grid;
-    const powerLine = (grid as unknown as { powerLine?: Uint8Array }).powerLine;
-    const roadElev = getGridRoadElev(grid);
     const frames = getSharedTreeFrames();
-    if (frames.length === 0) {
+    if (frames.length < TREE_CROWNS.length) {
       c.hasForest = false;
       return;
     }
 
-    const placed: Array<{ sp: Sprite; sortY: number }> = [];
-
-    for (let y = c.y0; y < c.y1; y++) {
-      const row = y * w;
-      for (let x = c.x0; x < c.x1; x++) {
-        const idx = row + x;
-        const hasRoad = road[idx] > 0;
-        const elev = hasRoad && roadElev ? roadElev[idx] : 0;
-        // Yüzey / viyadük yolları ve tünel ağzı (portal) karolarında ağaç dikme; saf yeraltı tünel içi temiz kalabilir
-        if (hasRoad) {
-          if (elev !== 2) continue;
-          const nearPortal =
-            (x > 0 && road[idx - 1] > 0 && (!roadElev || roadElev[idx - 1] !== 2)) ||
-            (x + 1 < w && road[idx + 1] > 0 && (!roadElev || roadElev[idx + 1] !== 2)) ||
-            (y > 0 && road[idx - w] > 0 && (!roadElev || roadElev[idx - w] !== 2)) ||
-            (y + 1 < h && road[idx + w] > 0 && (!roadElev || roadElev[idx + w] !== 2));
-          if (nearPortal) continue;
-        }
-        if (occ[idx] >= 0 || zone[idx] > 0 || (powerLine && powerLine[idx] === 1)) {
-          continue;
-        }
-
-        const t = terrain[idx];
-        let count = 0;
-        if (t === TERRAIN_FOREST) {
-          count = 2 + (hashCell(x, y, 41) > 0.42 ? 1 : 0);
-        } else if (t === TERRAIN_GRASS) {
-          // Orman sınırlarında ve açık çayırlarda seyrek doğal geçiş ağaçları
-          const edgeForest =
-            (x > 0 && terrain[idx - 1] === TERRAIN_FOREST) ||
-            (x + 1 < w && terrain[idx + 1] === TERRAIN_FOREST) ||
-            (y > 0 && terrain[idx - w] === TERRAIN_FOREST) ||
-            (y + 1 < h && terrain[idx + w] === TERRAIN_FOREST);
-          if (edgeForest && hashCell(x, y, 43) > 0.56) {
-            count = 1;
-          } else if (hashCell(x, y, 47) > 0.965) {
-            count = 1;
-          }
-        }
-
-        if (count === 0) continue;
-
-        const baseX = isoX(x + 0.5, y + 0.5);
-        const sortBaseY = flatIsoY(x + 0.5, y + 0.5);
-
-        for (let k = 0; k < count; k++) {
-          const rx = (hashCell(x, y, 50 + k * 7) - 0.5) * 32;
-          const ry = (hashCell(x, y, 80 + k * 11) - 0.5) * 15;
-          const frameIdx = Math.floor(hashCell(x, y, 120 + k * 13) * frames.length) % frames.length;
-          const sc = 0.34 + hashCell(x, y, 160 + k * 17) * 0.22;
-          const flip = hashCell(x, y, 200 + k * 19) > 0.5 ? -1 : 1;
-
-          const sp = new Sprite(frames[frameIdx]);
-          sp.anchor.set(0.48, 0.85);
-          // Ağaç kökü tam kendi noktasındaki zemine oturur (yamaçta havada kalmaz)
-          const tgx = x + 0.5 + (rx / HALF_W + ry / HALF_H) * 0.5;
-          const tgy = y + 0.5 + (ry / HALF_H - rx / HALF_W) * 0.5;
-          sp.position.set(baseX + rx, sortBaseY + ry + 3 - terrainField.zAt(tgx, tgy));
-          sp.scale.set(sc * flip, sc);
-          // Hafif organik renk sıcaklığı varyasyonu
-          const tone = hashCell(x, y, 240 + k * 23);
-          sp.tint = tone < 0.33 ? 0xeef5e8 : tone < 0.66 ? 0xffffff : 0xf4f2df;
-          placed.push({ sp, sortY: sortBaseY + ry });
-        }
-      }
+    // Yol/ray/bina karoları ağaçsız; komşu ağaçların tacı yolu kapatmaz (render/forestPlacement.ts)
+    const trees = planForestTrees(grid, c.x0, c.y0, c.x1, c.y1, {
+      zAt: (gx, gy) => terrainField.zAt(gx, gy),
+      roadHalf: (code) => getRoadStyle(code).asphaltHalf,
+      surfaceZ: (idx, layer) => deckField.surfaceZ(grid, idx, layer),
+      rail: this.railMask.get(this.game.state),
+    });
+    for (let i = 0; i < trees.length; i++) {
+      const tr = trees[i];
+      const sp = new Sprite(frames[tr.frame]);
+      sp.anchor.set(0.48, 0.85);
+      // Ağaç kökü tam kendi noktasındaki zemine oturur (yamaçta havada kalmaz)
+      sp.position.set(tr.wx, tr.wy + 3 - terrainField.zAt(tr.gx, tr.gy));
+      sp.scale.set(tr.scale * tr.flip, tr.scale);
+      // Hafif organik renk sıcaklığı varyasyonu
+      sp.tint = tr.tone < 0.33 ? 0xeef5e8 : tr.tone < 0.66 ? 0xffffff : 0xf4f2df;
+      (tr.behindDeck ? c.forestBackC : container).addChild(sp);
     }
-
-    placed.sort((a, b) => a.sortY - b.sortY);
-    for (let i = 0; i < placed.length; i++) {
-      container.addChild(placed[i].sp);
-    }
-    c.hasForest = placed.length > 0;
+    c.hasForest = trees.length > 0;
   }
 
   // --- İmar Bölgeleri (Boş İmarlı Arsalar) ---
@@ -3937,6 +4080,7 @@ export class ModernRenderer implements IModernRenderer {
     const worldMaxX = isoX(c.x1, c.y0);
     // Kabartma: yol tuvali chunk'ın en yüksek/en alçak zemin kaldırmasını da kapsamalı
     const roadZ = terrainField.rangeZ(c.x0 - 1, c.y0 - 1, c.x1 + 1, c.y1 + 1);
+    roadZ.max = Math.max(roadZ.max, deckField.maxZ(grid, c.x0 - 1, c.y0 - 1, c.x1 + 1, c.y1 + 1) - ROAD_MAX_LIFT_PX);
     const worldMinY = flatIsoY(c.x0, c.y0) - Math.max(0, roadZ.max);
     const worldMaxY = flatIsoY(c.x1, c.y1) - Math.min(0, roadZ.min);
     const originX = Math.floor(worldMinX - ROAD_CANVAS_PAD_X);
@@ -3976,7 +4120,14 @@ export class ModernRenderer implements IModernRenderer {
       const layer = roadLayerOnAxis(grid, nIdx, nx !== x ? 0 : 1);
       return layer < 0 ? 0 : roadElevCodeOnLayer(grid, nIdx, layer);
     };
-    const nbLift = (x: number, y: number, nx: number, ny: number): number => neighborRoadLiftPx(grid, x, y, nx, ny);
+    // onDeck: yükseltilmiş yüzeyler mutlak yükseklikle (düz izometrik tabana göre) çizilir; aksi halde zemine göre
+    let onDeck = false;
+    const isoY = (gx: number, gy: number): number => (onDeck ? flatIsoY(gx, gy) : groundIsoY(gx, gy));
+    const nbLift = (x: number, y: number, nx: number, ny: number): number => {
+      if (!onDeck) return groundArmLift(grid, x, y, nx, ny) * 2;
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) return 0;
+      return deckField.surfaceZOnAxis(grid, ny * w + nx, nx !== x ? 0 : 1);
+    };
 
     const fillPoly = (pts: number[], fillStyle: string) => {
       if (pts.length < 6) return;
@@ -3995,14 +4146,6 @@ export class ModernRenderer implements IModernRenderer {
       ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
       ctx.fillStyle = fillStyle;
       ctx.fill();
-    };
-
-    const strokeEllipse = (cx: number, cy: number, rx: number, ry: number, strokeStyle: string, width: number) => {
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-      ctx.strokeStyle = strokeStyle;
-      ctx.lineWidth = width;
-      ctx.stroke();
     };
 
     const drawGridRect = (
@@ -4211,8 +4354,8 @@ export class ModernRenderer implements IModernRenderer {
         const cyp = isoY(x + 0.5, y + 0.5) - liftY;
 
         if (interCfg?.mode === 'roundabout' && !isViaduct) {
-          fillEllipse(cxp, cyp, 23, 11.5, hexCss(st.asphaltColor));
-          strokeEllipse(cxp, cyp, 18.5, 9.2, rgbaCss(ROAD_LINE_WHITE, 0.65), 1.1);
+          fillEllipse(cxp, cyp, 24, 12, hexCss(st.asphaltColor));
+          drawRoundaboutMarkings(ctx, cxp, cyp, [ea, s, we, n], rgbaCss(ROAD_LINE_WHITE, 0.78));
           fillEllipse(cxp, cyp, 11.5, 5.8, hexCss(ROAD_SIDEWALK));
           fillEllipse(cxp, cyp, 9.2, 4.6, hexCss(ROAD_MEDIAN_GREEN));
           fillEllipse(cxp, cyp - 3.5, 4.2, 4.2, '#2f542d');
@@ -4977,10 +5120,10 @@ export class ModernRenderer implements IModernRenderer {
       let curVX = 0;
       let curVY = 0;
       let curVLift = VIADUCT_LIFT_PX;
-      const setViaductCell = (vx: number, vy: number, code: number): number => {
+      const setViaductCell = (vx: number, vy: number): number => {
         curVX = vx;
         curVY = vy;
-        curVLift = roadElevLiftPx(code);
+        curVLift = deckField.surfaceZ(grid, vy * w + vx, 0);
         return curVLift;
       };
 
@@ -5153,7 +5296,7 @@ export class ModernRenderer implements IModernRenderer {
           const idx = row + x;
           const rc = road[idx];
           if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
-          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const selfLift = setViaductCell(x, y) - terrainField.zCell(x, y);
 
           const st = getRoadStyle(rc);
           const rcN = linkCodeAt(x, y, 0, -1);
@@ -5210,11 +5353,11 @@ export class ModernRenderer implements IModernRenderer {
           const idx = row + x;
           const rc = road[idx];
           if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
-          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const selfLift = setViaductCell(x, y);
           const st = getRoadStyle(rc);
           const cxp = isoX(x + 0.5, y + 0.5);
           const groundLift = terrainLiftPx(grid, x, y);
-          // Ayak tabanı karonun zemininde (flatIsoY − zemin); tabliye yerel zemine göre selfLift kadar yukarıda
+          // Ayak tabanı karonun zemininde (flatIsoY − zemin); selfLift tabliyenin mutlak yüksekliğidir
           const cyp = flatIsoY(x + 0.5, y + 0.5) - groundLift;
           const wide = st.isHighway || st.rt === 'road_6l';
           if (terrain[idx] === TERRAIN_WATER) {
@@ -5222,10 +5365,13 @@ export class ModernRenderer implements IModernRenderer {
             if ((x + y) % 2 !== 0) continue;
             drawPierFoam(ctx, cxp, cyp, wide);
           }
-          drawConcretePier(cxp, cyp, wide, selfLift);
+          // Tabliye zemine değmek üzereyse (rampa dibi) ayak çizilmez
+          if (selfLift - groundLift < 6) continue;
+          drawConcretePier(cxp, cyp, wide, selfLift - groundLift);
         }
       }
 
+      onDeck = true;
       // C2: Beton kutu kesit alt tabliye kalınlığı + yükseltilmiş beton tabliye kenarı (-14 px)
       for (let y = c.y0; y < c.y1; y++) {
         const row = y * w;
@@ -5233,7 +5379,7 @@ export class ModernRenderer implements IModernRenderer {
           const idx = row + x;
           const rc = road[idx];
           if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
-          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const selfLift = setViaductCell(x, y);
 
           const st = getRoadStyle(rc);
           const rcN = linkCodeAt(x, y, 0, -1);
@@ -5267,9 +5413,9 @@ export class ModernRenderer implements IModernRenderer {
               r,
               w1,
               slabSkirtCss,
-              Math.max(0, l0 - 3.6),
+              l0 - 3.6,
               skirtLift,
-              Math.max(0, l1 - 3.6),
+              l1 - 3.6,
             );
             drawBezierTurnRibbon(
               lTurn.p0x,
@@ -5298,19 +5444,19 @@ export class ModernRenderer implements IModernRenderer {
           fillEllipse(cxp, cyp - skirtLift, r * TW * 0.54 * padBoost, r * TH * 0.54 * padBoost, slabSkirtCss);
           if (n) {
             const l = viaductEdgeLift(x, y - 1);
-            drawTaperedArm(x, y, 'n', r, (r + getRoadStyle(rcN).curbHalf) * 0.5, slabSkirtCss, skirtLift, Math.max(0, l - 3.6));
+            drawTaperedArm(x, y, 'n', r, (r + getRoadStyle(rcN).curbHalf) * 0.5, slabSkirtCss, skirtLift, l - 3.6);
           }
           if (s) {
             const l = viaductEdgeLift(x, y + 1);
-            drawTaperedArm(x, y, 's', r, (r + getRoadStyle(rcS).curbHalf) * 0.5, slabSkirtCss, skirtLift, Math.max(0, l - 3.6));
+            drawTaperedArm(x, y, 's', r, (r + getRoadStyle(rcS).curbHalf) * 0.5, slabSkirtCss, skirtLift, l - 3.6);
           }
           if (we) {
             const l = viaductEdgeLift(x - 1, y);
-            drawTaperedArm(x, y, 'w', r, (r + getRoadStyle(rcW).curbHalf) * 0.5, slabSkirtCss, skirtLift, Math.max(0, l - 3.6));
+            drawTaperedArm(x, y, 'w', r, (r + getRoadStyle(rcW).curbHalf) * 0.5, slabSkirtCss, skirtLift, l - 3.6);
           }
           if (ea) {
             const l = viaductEdgeLift(x + 1, y);
-            drawTaperedArm(x, y, 'e', r, (r + getRoadStyle(rcE).curbHalf) * 0.5, slabSkirtCss, skirtLift, Math.max(0, l - 3.6));
+            drawTaperedArm(x, y, 'e', r, (r + getRoadStyle(rcE).curbHalf) * 0.5, slabSkirtCss, skirtLift, l - 3.6);
           }
 
           // Üst beton tabliye yüzeyi (-14 px)
@@ -5330,7 +5476,7 @@ export class ModernRenderer implements IModernRenderer {
           const idx = row + x;
           const rc = road[idx];
           if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
-          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const selfLift = setViaductCell(x, y);
           const st = getRoadStyle(rc);
           const n = linkCodeAt(x, y, 0, -1) > 0;
           const s = linkCodeAt(x, y, 0, 1) > 0;
@@ -5375,7 +5521,7 @@ export class ModernRenderer implements IModernRenderer {
           const idx = row + x;
           const rc = road[idx];
           if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
-          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const selfLift = setViaductCell(x, y);
 
           const st = getRoadStyle(rc);
           const rcN = linkCodeAt(x, y, 0, -1);
@@ -5433,7 +5579,7 @@ export class ModernRenderer implements IModernRenderer {
           const idx = row + x;
           const rc = road[idx];
           if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx])) continue;
-          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const selfLift = setViaductCell(x, y);
 
           const st = getRoadStyle(rc);
           const n = linkCodeAt(x, y, 0, -1) > 0;
@@ -5529,7 +5675,7 @@ export class ModernRenderer implements IModernRenderer {
           const idx = row + x;
           const rc = road[idx];
           if (rc === 0 || !roadElev || !isElevatedRoadCode(roadElev[idx]) || terrain[idx] !== TERRAIN_WATER) continue;
-          const selfLift = setViaductCell(x, y, roadElev[idx]);
+          const selfLift = setViaductCell(x, y);
           const r = getRoadStyle(rc).curbHalf;
           const n = linkCodeAt(x, y, 0, -1) > 0;
           const s = linkCodeAt(x, y, 0, 1) > 0;
@@ -5567,35 +5713,45 @@ export class ModernRenderer implements IModernRenderer {
             const xcode = roadXElevCode(meta);
             if (!isElevatedRoadCode(xcode)) continue;
             const axis = roadXAxis(meta);
-            const lift = roadElevLiftPx(xcode);
+            const lift = deckField.surfaceZ(grid, idx, 1);
+            const rel = lift - terrainField.zCell(x, y);
             const st = getRoadStyle(xc);
             const r = st.curbHalf;
             const a = st.asphaltHalf;
-            const shDx = 2 + lift * 0.34;
-            const shDy = 2.6 + lift * 0.35;
-            const toneCss = hexCss(st.asphaltColor);
-            const edge: Array<{ dir: 'n' | 's' | 'w' | 'e'; lift: number }> = [];
+            const shDx = 2 + rel * 0.34;
+            const shDy = 2.6 + rel * 0.35;
+            const toneCss = hexCss(
+              adjustBrightness(st.asphaltColor, 1.04 + smoothValueNoise(x * 0.35, y * 0.35, 211) * 0.03),
+            );
+            const edge: Array<{ dir: 'n' | 's' | 'w' | 'e'; lift: number; linked: boolean }> = [];
             for (const [dir, dx, dy] of sides) {
               if ((dx !== 0 ? 0 : 1) !== axis) continue;
               const linked = roadLayerLinkedNeighborCode(grid, x, y, 1, dx, dy) > 0;
-              edge.push({ dir, lift: linked ? (lift + nbLift(x, y, x + dx, y + dy)) * 0.5 : lift });
+              edge.push({ dir, linked, lift: linked ? (lift + nbLift(x, y, x + dx, y + dy)) * 0.5 : lift });
             }
+            onDeck = false;
             for (const e of edge) drawTaperedArm(x, y, e.dir, r, r, 'rgba(10, 16, 28, 0.34)', 0, 0, shDx, shDy);
-            for (const e of edge) drawTaperedArm(x, y, e.dir, r, r, '#6f7887', lift - 3.6, Math.max(0, e.lift - 3.6));
-            for (const e of edge) drawTaperedArm(x, y, e.dir, r, r, '#bfc7d3', lift, e.lift);
-            for (const e of edge) drawTaperedArm(x, y, e.dir, a, a, toneCss, lift, e.lift);
-            // Orta şerit çizgisi ve iki yanda beton korkuluk
+            onDeck = true;
             const l0 = edge[0]?.lift ?? lift;
             const l1 = edge[1]?.lift ?? lift;
-            if (axis === 1) {
-              drawDashedCanvas(isoX(x + 0.5, y), isoY(x + 0.5, y) - l0, isoX(x + 0.5, y + 1), isoY(x + 0.5, y + 1) - l1, 5, 4, rgbaCss(ROAD_LINE_WHITE, 0.8), 1.2);
-              drawParapetWall(isoX(x + 0.5 - r, y), isoY(x + 0.5 - r, y) - l0, isoX(x + 0.5 - r, y + 1), isoY(x + 0.5 - r, y + 1) - l1, 3.6, true);
-              drawParapetWall(isoX(x + 0.5 + r, y), isoY(x + 0.5 + r, y) - l0, isoX(x + 0.5 + r, y + 1), isoY(x + 0.5 + r, y + 1) - l1, 4.0, false);
-            } else {
-              drawDashedCanvas(isoX(x, y + 0.5), isoY(x, y + 0.5) - l0, isoX(x + 1, y + 0.5), isoY(x + 1, y + 0.5) - l1, 5, 4, rgbaCss(ROAD_LINE_WHITE, 0.8), 1.2);
-              drawParapetWall(isoX(x, y + 0.5 - r), isoY(x, y + 0.5 - r) - l0, isoX(x + 1, y + 0.5 - r), isoY(x + 1, y + 0.5 - r) - l1, 3.6, true);
-              drawParapetWall(isoX(x, y + 0.5 + r), isoY(x, y + 0.5 + r) - l0, isoX(x + 1, y + 0.5 + r), isoY(x + 1, y + 0.5 + r) - l1, 4.0, false);
-            }
+            // Tabliyenin `off` yanındaki kenarı (yolun başı ve sonu)
+            const side = (off: number): [number, number, number, number] => {
+              const [ax, ay, bx, by] = axis === 1 ? [x + 0.5 + off, y, x + 0.5 + off, y + 1] : [x, y + 0.5 + off, x + 1, y + 0.5 + off];
+              return [isoX(ax, ay), isoY(ax, ay) - l0, isoX(bx, by), isoY(bx, by) - l1];
+            };
+            // Döşeme kalınlığı yalnızca öndeki yan yüzde görünür; uçlara taşırmak komşu tabliyeyi örter
+            const front = side(r);
+            fillPoly([front[0], front[1], front[2], front[3], front[2], front[3] + 3.6, front[0], front[1] + 3.6], '#6f7887');
+            for (const e of edge) drawTaperedArm(x, y, e.dir, r, r, '#bfc7d3', lift, e.lift);
+            drawParapetWall(...side(-r), 3.8, true);
+            for (const e of edge) drawTaperedArm(x, y, e.dir, a, a, toneCss, lift, e.lift);
+            // Şerit çizgileri ana tabliyeyle aynı; önde beton korkuluk
+            const on = (dir: string): boolean => edge.some((e) => e.dir === dir && e.linked);
+            drawCellMarkings(x, y, xc, st, on('n'), on('s'), on('w'), on('e'), lift, true);
+            // Kol uçları komşu karoya hafifçe taşar: korkuluk taşan asfaltı da örtecek kadar uzatılır
+            const ex = (front[2] - front[0]) * 0.1;
+            const ey = (front[3] - front[1]) * 0.1;
+            drawParapetWall(front[0] - ex, front[1] - ey, front[2] + ex, front[3] + ey, 4.0, false);
           }
         }
       }
@@ -5868,6 +6024,55 @@ export class ModernRenderer implements IModernRenderer {
     this.objectsLayer.sortableChildren = false;
   }
 
+  /**
+   * Yüksek bir tabliyenin altından geçen tel: tabliyenin örttüğü kısım çizilmez (tel katmanı yolun üstündedir).
+   * Açıklıkta tabliye yoksa false döner ve tel tek eğriyle çizilir.
+   */
+  private drawWireAroundDecks(
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    sag: number,
+    stroke: { width: number; color: number; alpha: number },
+  ): boolean {
+    const grid = this.game.state.grid;
+    // Direk uçları düz izometrik tabana göre: tel yüksekliği iki uçta zemin + direk boyu
+    const steps = 32;
+    const hidden: boolean[] = [];
+    let any = false;
+    const a = terrainField.pick(x0, y0 + 22);
+    const b = terrainField.pick(x1, y1 + 22);
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const gx = a.x + (b.x - a.x) * t;
+      const gy = a.y + (b.y - a.y) * t;
+      const sy = y0 + (y1 - y0) * t + sag * 2 * t * (1 - t);
+      const hide = wireUnderDeck(grid, gx, gy, flatIsoY(gx, gy) - sy);
+      hidden.push(hide);
+      any = any || hide;
+    }
+    if (!any) return false;
+    const g = this.wireLayer;
+    for (const off of [-5, 5]) {
+      let pen = false;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        if (hidden[i]) {
+          pen = false;
+          continue;
+        }
+        const px = x0 + (x1 - x0) * t + off;
+        const py = y0 + (y1 - y0) * t + sag * 2 * t * (1 - t);
+        if (pen) g.lineTo(px, py);
+        else g.moveTo(px, py);
+        pen = true;
+      }
+    }
+    g.stroke(stroke);
+    return true;
+  }
+
   private rebuildPowerWires(): void {
     const g = this.wireLayer;
     g.clear();
@@ -5897,6 +6102,7 @@ export class ModernRenderer implements IModernRenderer {
       const my = (y0 + y1) * 0.5 + sag;
       const col = isPowerOverlay ? (energized ? 0xffe066 : 0xe85468) : 0x1b222e;
       const width = isPowerOverlay ? 1.75 : 1.1;
+      if (this.drawWireAroundDecks(x0, y0, x1, y1, sag, { width, color: col, alpha: wireAlpha })) return;
 
       g.moveTo(x0 - 5, y0).quadraticCurveTo(mx - 5, my, x1 - 5, y1);
       g.moveTo(x0 + 5, y0).quadraticCurveTo(mx + 5, my, x1 + 5, y1);
@@ -6169,11 +6375,12 @@ export class ModernRenderer implements IModernRenderer {
     const lines = ext.transitLines;
     if (!lines || lines.length === 0) return;
     const state = this.game.state;
+    const rings = roundaboutCells(state);
     for (let li = 0; li < lines.length; li++) {
       const line = state.transitLines[li];
       if (!line || !line.stops || line.stops.length < 2 || line.broken) continue;
       const spec = TRANSIT_SPEED[line.kind];
-      const geom = buildRouteGeom(line, state.grid, spec.lane);
+      const geom = buildRouteGeom(line, state.grid, spec.lane, rings);
       if (!geom) continue;
       const vehCount = clamp(line.vehicleCount || 1, 1, 16);
       const lineName = line.name?.trim() || '';
@@ -6251,6 +6458,23 @@ export class ModernRenderer implements IModernRenderer {
     };
   }
 
+  getViewCorners(): Array<{ gx: number; gy: number }> {
+    const b = this.camera.getVisibleWorldBounds();
+    // Zemin yüksekliği ekranın ortasındaki karodan alınır (dört köşe için tek kot)
+    const mid = terrainField.pick((b.minX + b.maxX) / 2, (b.minY + b.maxY) / 2);
+    const z = terrainField.zAt(mid.x, mid.y);
+    const toGrid = (wx: number, wy: number): { gx: number; gy: number } => {
+      const u = wx / HALF_W;
+      const v = (wy + z) / HALF_H;
+      return { gx: (v + u) / 2, gy: (v - u) / 2 };
+    };
+    return [toGrid(b.minX, b.minY), toGrid(b.maxX, b.minY), toGrid(b.maxX, b.maxY), toGrid(b.minX, b.maxY)];
+  }
+
+  overlayColorAt(idx: number, overlay: ModernOverlay): { color: number; alpha: number } | null {
+    return this.sampleOverlayCell(this.game.state.grid, idx, overlay);
+  }
+
   private readonly transitSample: RouteSample = { gx: 0, gy: 0, dx: 0, dy: 0, lo: 0, hi: 0, t: 0, lift: 0 };
 
   /**
@@ -6260,12 +6484,12 @@ export class ModernRenderer implements IModernRenderer {
   private transitLiftAt(tv: TransitVehicleAgent, smp: RouteSample): { liftPx: number; inTunnel: boolean } {
     const grid = this.game.state.grid;
     const geom = tv.geom!;
-    const terrain = terrainLiftPx(grid, smp.gx, smp.gy);
+    const terrain = terrainField.zAt(smp.gx, smp.gy);
     if (tv.kind !== 'bus' && tv.kind !== 'tram') return { liftPx: terrain, inTunnel: false };
     const a = geom.cells[smp.lo];
     const b = geom.cells[smp.hi];
     if (a < 0 || b < 0) return { liftPx: terrain, inTunnel: false };
-    vehicleRoadLift(grid, a, b, smp.t, this.vehicleLiftScratch);
+    vehicleRoadLift(grid, a, b, smp.t, this.vehicleLiftScratch, smp.gx, smp.gy);
     return { liftPx: this.vehicleLiftScratch.liftPx + terrain, inTunnel: this.vehicleLiftScratch.inTunnel };
   }
 
@@ -6340,7 +6564,7 @@ export class ModernRenderer implements IModernRenderer {
       for (let k = 0; k < tv.cars.length; k++) {
         sampleRoute(geom, tv.dist - (k + 1) * 0.92, smp);
         const cx = isoX(smp.gx, smp.gy);
-        const cy = isoY(smp.gx, smp.gy) - this.transitLiftAt(tv, smp).liftPx;
+        const cy = flatIsoY(smp.gx, smp.gy) - this.transitLiftAt(tv, smp).liftPx;
         this.placeTransitSprite(tv, tv.cars[k], this.deltaToDir(smp.dx, smp.dy), cx, cy, i);
       }
       if (showRoutes) this.transitView.drawVehicleMarker(sx, sy - 10, tv.color);
@@ -6804,6 +7028,10 @@ export class ModernRenderer implements IModernRenderer {
             // Elektriksiz (dönüşümlü kesinti / bağlantısız) bina: ucuz gri tint ile soluk & karanlık
             tint = multiplyColor(tint, UNPOWERED_BUILDING_TINT);
           }
+          if (b.fireDamage !== undefined || b.alerts.includes('fire')) {
+            const inc = this.game.state.emergencies?.incidents.find((it) => it.buildingId === b.id && it.kind === 'fire');
+            tint = multiplyColor(tint, scorchTint(b, inc?.damage ?? 0));
+          }
           sp.tint = tint;
         }
 
@@ -6835,7 +7063,7 @@ export class ModernRenderer implements IModernRenderer {
       : `${shadowHash >>> 0}|${shadowVisibleList.length}|${Math.round(this.daylight.shadowDx * 10)}|${Math.round(this.daylight.shadowDy * 10)}|${Math.round(this.daylight.shadowAlpha * 100)}`;
     if (shadowSig !== this.lastShadowSig) {
       this.lastShadowSig = shadowSig;
-      if (pipeView || shadowVisibleList.length === 0) {
+      if (pipeView || shadowVisibleList.length === 0 || this.quality.shadows === 'off') {
         this.shadowLayer.visible = false;
       } else {
         const shadowTex = getSharedShadowTexture();
@@ -6890,7 +7118,7 @@ export class ModernRenderer implements IModernRenderer {
             if (!contactSp.visible) contactSp.visible = true;
 
             // 2) Yönlü uzayan kule / bina gölgesi (+x, +y ekseninde güneş yönüne göre uzar)
-            if (!isFlatOutdoor && castFactor >= 0.48) {
+            if (!isFlatOutdoor && castFactor >= 0.48 && this.quality.shadows === 'full') {
               const castLen = baseLen * castFactor * (1 + (Math.max(b.w, b.h) - 1) * 0.12);
               const castSp = this.getShadowPoolSprite(used++, shadowTex);
               castSp.position.set(baseX + sunDirX * castLen * 0.56, baseY + sunDirY * castLen * 0.56);
@@ -7015,6 +7243,7 @@ export class ModernRenderer implements IModernRenderer {
   }
 
   private refreshAllSpriteTextures(): void {
+    ensureLiveryTextures();
     for (const [, rec] of this.buildingSprites) {
       rec.defId = '__refresh__';
     }
@@ -7061,15 +7290,16 @@ export class ModernRenderer implements IModernRenderer {
     this.lastNightSig = '';
   }
 
-  private tripKindToVehicleKind(tripKind: SmartCityTrip['kind'], id: number): VehicleKind {
+  private tripKindToVehicleKind(tripKind: SmartCityTrip['kind']): VehicleKind {
     if (tripKind === 'truck') return 'truck';
     if (tripKind === 'bus') return 'bus';
-    if (tripKind === 'emergency') return id % 2 === 0 ? 'ambulance' : 'firetruck';
+    // İtfaiye ve polis araçları yalnız gerçek olaylarda yola çıkar (modernEmergencies.ts)
+    if (tripKind === 'emergency') return 'ambulance';
     return 'car';
   }
 
   private vehicleSpeedForKind(kind: VehicleKind): number {
-    if (kind === 'car') return 1.85;
+    if (kind === 'car' || kind === 'taxi') return 1.85;
     if (kind === 'ambulance' || kind === 'firetruck') return 2.15;
     if (kind === 'bus') return 1.35;
     return 1.45;
@@ -7104,6 +7334,76 @@ export class ModernRenderer implements IModernRenderer {
     // Yedek dolaşımdaki araçlar artık rotalarını uzatmaz: kısa sürede varış yapıp gerçek A* yolculuğuna doğarlar
   }
 
+  private readonly taxiPools = new Map<number, { hash: number; trips: TaxiTrip[]; n: number }>();
+  private taxiSyncTimer = 0;
+  /** Kalite düştü: fazla taksiler seferin bitmesi beklenmeden kalkar. */
+  private taxiTrim = false;
+  private taxiTargets = new Map<number, number>();
+  private taxiTargetTotal = 0;
+
+  /** Durağın sıradaki seferi: 6 rotalık havuz, yol ağı değişince baştan; her 8 seferde bir rota tazelenir. */
+  private nextTaxiTrip(depotId: number): TaxiTrip | null {
+    let pool = this.taxiPools.get(depotId);
+    if (!pool || pool.hash !== this.lastRoadGridHash) {
+      pool = { hash: this.lastRoadGridHash, trips: [], n: pool?.n ?? 0 };
+      this.taxiPools.set(depotId, pool);
+    }
+    const n = pool.n++;
+    if (pool.trips.length < 6 || n % 8 === 0) {
+      const trip = sampleTaxiTrip(this.game.state, depotId, n);
+      if (trip) {
+        if (pool.trips.length < 6) pool.trips.push(trip);
+        else pool.trips[(n >> 3) % 6] = trip;
+        return trip;
+      }
+    }
+    return pool.trips.length > 0 ? pool.trips[n % pool.trips.length] : null;
+  }
+
+  /** Çalışan duraklara göre haritada görünecek taksi sayısı (durak başına ≤6, toplam ≤24; grafik kalitesiyle azalır). */
+  private refreshTaxiTargets(dt: number): void {
+    this.taxiSyncTimer -= dt;
+    if (this.taxiSyncTimer > 0) return;
+    this.taxiSyncTimer = 1;
+    this.taxiTargets.clear();
+    this.taxiTargetTotal = 0;
+    for (const d of this.game.state.taxi?.depots ?? []) {
+      const b = this.game.state.buildings.find((o) => o.id === d.id);
+      if (!b || d.fleet <= 0 || d.passengers <= 0 || !isTaxiDepotActive(this.game.state, b)) continue;
+      const k = Math.min(24 - this.taxiTargetTotal, Math.max(1, Math.round(clamp(Math.round(2 + (d.passengers / Math.max(1, d.capacity)) * 4), 2, 6) * this.quality.vehicles)));
+      if (k <= 0) break;
+      this.taxiTargets.set(d.id, k);
+      this.taxiTargetTotal += k;
+    }
+  }
+
+  /** Taksi görevlerini hedef sayılarla eşitler: eksikse park hâlindeki araç taksi olur, durağı kapanan taksi kalkar. */
+  private syncTaxiDuties(): void {
+    if (this.taxiTargetTotal === 0 && !this.vehicles.some((v) => v.taxi)) return;
+    const trim = this.taxiTrim;
+    this.taxiTrim = false;
+    const have = new Map<number, number>();
+    for (const v of this.vehicles) {
+      if (!v.taxi) continue;
+      const id = v.taxi.depotId;
+      const n = (have.get(id) ?? 0) + 1;
+      const want = this.taxiTargets.get(id) ?? 0;
+      if (want === 0 || (n > want && (v.parked || (trim && v.id !== this.followedVehicleId)))) {
+        this.parkVehicle(v, true);
+        delete v.taxi;
+        continue;
+      }
+      have.set(id, n);
+    }
+    for (const [id, want] of this.taxiTargets) {
+      for (let k = have.get(id) ?? 0; k < want; k++) {
+        const v = this.vehicles.find((o) => o.parked && !o.taxi);
+        if (!v) return;
+        v.taxi = { depotId: id, pickupIdx: 0, dropIdx: 0 };
+      }
+    }
+  }
+
   private nextPooledTrip(): SmartCityTrip | null {
     const len = this.cachedTrips.length;
     if (len === 0) return null;
@@ -7125,7 +7425,7 @@ export class ModernRenderer implements IModernRenderer {
 
   private vehicleSpriteWidth(kind: VehicleKind): number {
     // Evlere göre gerçekçi ölçek: eski genişliklerin %80'i (türler arası oran korunur)
-    const base = kind === 'car' ? 20 : kind === 'ambulance' ? 23 : kind === 'bus' ? 29 : 27;
+    const base = kind === 'car' || kind === 'taxi' ? 20 : kind === 'ambulance' ? 23 : kind === 'bus' ? 29 : 27;
     return base * VEHICLE_SCALE;
   }
 
@@ -7178,7 +7478,7 @@ export class ModernRenderer implements IModernRenderer {
     return mask;
   }
 
-  /** Sinyalli kavşağın görsel yeşil süresi (sn) veya -1. Kısa süreli önbellek. */
+  /** Sinyalli kavşağın görsel yeşil süresi (sn), dönel kavşakta -2, diğerlerinde -1. Kısa süreli önbellek. */
   private junctionSignalGreen(cell: number): number {
     const cached = this.signalGreenCache.get(cell);
     if (cached !== undefined) return cached;
@@ -7186,12 +7486,23 @@ export class ModernRenderer implements IModernRenderer {
     const x = cell % w;
     const y = (cell - x) / w;
     const cfg = this.getIntersectionConfig(x, y);
-    const green = cfg && cfg.mode === 'signal' ? clamp((cfg.greenSec ?? 30) * 0.22, 4, 10) : -1;
+    const green =
+      cfg?.mode === 'signal'
+        ? clamp((cfg.greenSec ?? 30) * 0.22, 4, 10)
+        : cfg?.mode === 'roundabout' && !isElevatedRoadCode(this.game.state.grid.roadElev[cell])
+          ? -2
+          : -1;
     this.signalGreenCache.set(cell, green);
     return green;
   }
 
   private readonly trafficWorld: TrafficPlanWorld = {
+    width: 0,
+    isRoundabout: (cell: number) =>
+      this.junctionMask !== null && this.junctionMask[cell] === 1 && this.junctionSignalGreen(cell) === -2,
+    edgeSlot: (from: number, dir: number, id: number) =>
+      this.edgeSlot(from, from + TRAFFIC_DIR_DX[dir] + TRAFFIC_DIR_DY[dir] * this.game.state.grid.w, id),
+    laneOffset: (cell: number, slot: number) => this.vehicleLaneDist(this.game.state.grid.road[cell], slot),
     isJunction: (cell: number) => this.junctionMask !== null && this.junctionMask[cell] === 1,
     signalAxis: (cell: number) => {
       const green = this.junctionSignalGreen(cell);
@@ -7243,14 +7554,19 @@ export class ModernRenderer implements IModernRenderer {
     const { w, road } = grid;
     const junction = this.junctionMask;
     for (let attempt = 0; attempt < 4; attempt++) {
-      const trip = this.nextPooledTrip();
+      const cab = v.taxi ? this.nextTaxiTrip(v.taxi.depotId) : null;
+      const trip = v.taxi ? null : this.nextPooledTrip();
+      if (v.taxi && !cab) return false;
       let path: SmartPathNode[];
       let own = false;
       let idx = 0;
-      if (trip && trip.path.length >= 2) {
-        path = trip.path;
+      const route = cab?.path ?? trip?.path;
+      if (route && route.length >= 2) {
+        path = route;
         const maxSeg = path.length - 2;
         idx = randomize && maxSeg > 0 ? Math.floor(Math.random() * (maxSeg + 1)) : 0;
+        // Kavşağın içinden doğma: ilk uygun karoya kaydır
+        while (junction && idx < maxSeg && junction[path[idx].y * w + path[idx].x]) idx++;
       } else {
         if (this.roadCells.length === 0) return false;
         const cell = this.roadCells[Math.floor(Math.random() * this.roadCells.length)];
@@ -7268,13 +7584,12 @@ export class ModernRenderer implements IModernRenderer {
       const aCell = a.y * w + a.x;
       const bCell = b.y * w + b.x;
       if (road[aCell] === 0 || road[bCell] === 0) continue;
-      const kind = trip ? this.tripKindToVehicleKind(trip.kind, v.id) : v.kind;
+      const kind: VehicleKind = cab ? 'taxi' : trip ? this.tripKindToVehicleKind(trip.kind) : v.kind === 'taxi' ? 'car' : v.kind;
       const hl = this.vehicleHalfLen(kind);
-      let tMin = 0.2;
-      let tMax = 0.8;
-      if (junction && junction[aCell]) tMin = Math.max(tMin, TRAFFIC_BOX_HALF + hl + 0.02);
-      if (junction && junction[bCell]) tMax = Math.min(tMax, 1 - TRAFFIC_STOP_DIST - hl - 0.02);
-      if (tMin > tMax) continue;
+      if (junction && junction[aCell]) continue;
+      const tMax = Math.min(0.8, trafficSpawnMaxT(this.trafficWorld, bCell, hl));
+      const tMin = Math.min(0.2, tMax);
+      if (tMin < 0.05 || !trafficSpawnClear(this.trafficWorld, this.trafficPlanAgents, aCell)) continue;
       const t = randomize ? tMin + (tMax - tMin) * Math.random() : tMin;
       const slot = this.edgeSlot(aCell, bCell, v.id);
       const lane = this.vehicleLaneDist(road[aCell], slot);
@@ -7311,13 +7626,15 @@ export class ModernRenderer implements IModernRenderer {
       v.parked = false;
       v.fadeIn = 0;
       v.fadeOut = 0;
-      v.slowTime = 0;
+      v.detourIn = 0;
       v.curGx = px;
       v.curGy = py;
       v.screenX = isoX(px, py);
       v.screenY = isoY(px, py);
       v.dir = this.deltaToDir(TRAFFIC_DIR_DX[dir], TRAFFIC_DIR_DY[dir]);
-      if (trip) {
+      if (cab && v.taxi) {
+        this.assignTaxiTrip(v, v.taxi, cab, 0);
+      } else if (trip) {
         v.originLabel = trip.originLabel;
         v.destLabel = trip.destLabel;
         v.metaRoute = false;
@@ -7332,13 +7649,55 @@ export class ModernRenderer implements IModernRenderer {
     return false;
   }
 
+  private assignTaxiTrip(v: VehicleAgent, duty: TaxiDuty, trip: TaxiTrip, offset: number): void {
+    duty.pickupIdx = offset + trip.pickupIdx;
+    duty.dropIdx = offset + trip.dropIdx;
+    const name = (id: number): string => this.game.state.buildings.find((b) => b.id === id)?.defId ?? '';
+    v.originLabel = name(trip.fromId);
+    v.destLabel = name(trip.toId);
+    v.metaRoute = false;
+  }
+
   /** Rotada mevcut kenardan sonra en az bir kenar daha olmasını sağlar (dönüş yayı ve kavşak hakkı için). */
   private ensureVehicleLookahead(v: VehicleAgent, followId: number | null): void {
     const path = v.path;
     if (!path) return;
-    if (path.length - v.pathIdx >= 3) return;
+    const junction = this.junctionMask;
+    // Serbest dolaşan araç bitişik kavşak zincirinin ötesini de bilmeli (kavşak ortasında karar vermesin)
+    const openEnd = (p: SmartPathNode[]): boolean => {
+      const e = p[p.length - 1];
+      return v.ownPath && junction !== null && p.length - v.pathIdx < 14 && junction[e.y * this.game.state.grid.w + e.x] === 1;
+    };
+    const short = path.length - v.pathIdx < 3;
+    if (!short && !openEnd(path)) return;
 
-    if (v.id === followId && !v.chainTried && this.cachedTrips.length > 0) {
+    if (v.taxi) {
+      // Taksi rotası duraktan durağa bellidir: kavşak ucunda rastgele uzatılmaz
+      if (!short) return;
+      if (v.id === followId && !v.chainTried) {
+        // Takip edilen taksi durağa varınca yeni sefere kesintisiz çıkar
+        v.chainTried = true;
+        const trip = this.nextTaxiTrip(v.taxi.depotId);
+        const { grid, intersections } = this.game.state;
+        const last = path[path.length - 1];
+        const start = trip?.path[0];
+        const link = !start
+          ? null
+          : start.x === last.x && start.y === last.y
+            ? [last]
+            : findSmartRoadPath(grid, intersections, last, start, 1600);
+        if (trip && link) {
+          const head = path.slice(v.pathIdx).concat(link.slice(1));
+          v.path = head.concat(trip.path.slice(1));
+          v.pathIdx = 0;
+          v.ownPath = true;
+          this.assignTaxiTrip(v, v.taxi, trip, head.length - 1);
+          return;
+        }
+      }
+    }
+
+    if (short && v.id === followId && !v.taxi && !v.chainTried && this.cachedTrips.length > 0) {
       // Takip edilen araç: hedefe varmadan yeni A* rotasını kesintisiz zincirle (kamera sıçraması yok)
       v.chainTried = true;
       const { grid, intersections } = this.game.state;
@@ -7364,7 +7723,7 @@ export class ModernRenderer implements IModernRenderer {
     }
 
     // A* rotaları hazırsa takip edilmeyen araçlar rotanın sonunda varış yapar (sonra yeni yolculuğa doğar)
-    if (v.id !== followId && this.cachedTrips.length > 0) return;
+    if (v.id !== followId && (v.taxi || this.cachedTrips.length > 0)) return;
     if (!v.ownPath) {
       v.path = path.slice(v.pathIdx);
       v.pathIdx = 0;
@@ -7377,7 +7736,7 @@ export class ModernRenderer implements IModernRenderer {
       v.pathIdx = 0;
     }
     let guard = 0;
-    while (own.length - v.pathIdx < 3 && guard++ < 4) {
+    while ((own.length - v.pathIdx < 3 || openEnd(own)) && guard++ < 14) {
       const last = own[own.length - 1];
       const prev = own.length >= 2 ? own[own.length - 2] : null;
       const nxt = this.pickNextRoadNeighbor(last.x, last.y, prev ? prev.x : -1, prev ? prev.y : -1);
@@ -7417,7 +7776,7 @@ export class ModernRenderer implements IModernRenderer {
       return { key: dirKey, flipX: false };
     }
     const fallback =
-      kind === 'car'
+      kind === 'car' || kind === 'taxi'
         ? id % 2 === 0
           ? 'veh_car_blue'
           : 'veh_car_red'
@@ -7537,7 +7896,7 @@ export class ModernRenderer implements IModernRenderer {
       spawnRandom: true,
       fadeIn: 0,
       fadeOut: 0,
-      slowTime: 0,
+      detourIn: 0,
       chainTried: false,
     };
     return v;
@@ -7561,9 +7920,11 @@ export class ModernRenderer implements IModernRenderer {
     const popFactor = Math.floor(this.game.state.pop / 42);
     // Araçlar artık üst üste binmediği için yol başına yoğunluk kavşak kapasitesine göre biraz düşük tutulur
     const roadCap = Math.min(MAX_VISIBLE_VEHICLE_SPRITES, Math.max(18, Math.floor(roadCount * 0.34)));
-    const targetCount = clamp(18 + popFactor, 18, roadCap);
+    this.refreshTaxiTargets(dt);
+    const targetCount =
+      Math.max(6, Math.round(clamp(18 + popFactor, 18, roadCap) * this.quality.vehicles)) + this.taxiTargetTotal;
 
-    const junction = this.refreshJunctionMask();
+    this.refreshJunctionMask();
     this.refreshCityTripsIfNeeded(targetCount);
 
     while (this.vehicles.length < targetCount) {
@@ -7583,6 +7944,8 @@ export class ModernRenderer implements IModernRenderer {
       if (v) v.sprite.destroy();
     }
 
+    this.syncTaxiDuties();
+
     const grid = this.game.state.grid;
     const { w, road, traffic } = grid;
     const roadElev = getGridRoadElev(grid);
@@ -7597,6 +7960,7 @@ export class ModernRenderer implements IModernRenderer {
           : 1.0;
     const simDt = Math.min(0.1, dt) * speedMult;
     this.trafficClock += simDt;
+    this.trafficWorld.width = w;
     this.signalCacheTimer += dt;
     if (this.signalCacheTimer > 2) {
       this.signalCacheTimer = 0;
@@ -7642,6 +8006,7 @@ export class ModernRenderer implements IModernRenderer {
         waitTime: 0,
         grantedPrev: false,
         endT: 2,
+        ahead: [],
       });
     }
     agents.length = n;
@@ -7660,11 +8025,7 @@ export class ModernRenderer implements IModernRenderer {
           const nn = path.length > v.pathIdx + 2 ? path[v.pathIdx + 2] : null;
           v.nextDir = nn ? trafficDirOf(nn.x - v.nextGx, nn.y - v.nextGy) : -1;
           v.nextSlot = nn ? this.edgeSlot(toCell, nn.y * w + nn.x, v.id) : v.slot;
-          if (v.nextDir < 0) {
-            v.endT = junction[toCell] ? Math.max(0.05, 1 - TRAFFIC_STOP_DIST - v.halfLen) : 0.85;
-          } else {
-            v.endT = 2;
-          }
+          v.endT = v.nextDir < 0 ? trafficEndT(this.trafficWorld, toCell, v.halfLen) : 2;
           if (v.t >= v.endT) {
             this.parkVehicle(v, false);
           }
@@ -7686,6 +8047,7 @@ export class ModernRenderer implements IModernRenderer {
       ag.waitTime = v.waitTime;
       ag.grantedPrev = v.grantedPrev;
       ag.endT = v.endT;
+      fillTrafficAhead(this.trafficWorld, v.path as SmartPathNode[], v.pathIdx, ag.ahead as number[]);
     }
 
     // 3) Şerit kovalı araç takibi + kavşak dur çizgisi / geçiş hakkı planı (O(n log n))
@@ -7694,6 +8056,8 @@ export class ModernRenderer implements IModernRenderer {
 
     const step = this.trafficStep;
     const pose = this.trafficPose;
+    const tw = this.trafficWorld;
+    const ringLeg = this.trafficRingLeg;
     let visibleSpritesDrawn = 0;
 
     for (let i = 0; i < n; i++) {
@@ -7709,29 +8073,48 @@ export class ModernRenderer implements IModernRenderer {
       if (simDt > 0) {
         const turningAhead = v.nextDir >= 0 && v.nextDir !== v.dirCode && v.t > 0.3;
         const turningNow = v.prevDir >= 0 && v.prevDir !== v.dirCode && v.t < TRAFFIC_TURN_RADIUS;
-        const desired = nominal * (turningAhead || turningNow ? 0.65 : 1);
+        const onRing =
+          (v.t < ROUNDABOUT_ZONE && v.prevDir >= 0 && tw.isRoundabout?.(agents[i].from)) ||
+          (v.t > 0.3 && v.nextDir >= 0 && tw.isRoundabout?.(agents[i].to));
+        const desired = nominal * (turningAhead || turningNow || onRing ? 0.65 : 1);
         stepTrafficSpeed(v.vel, desired, plan.free[i], simDt, step);
         v.vel = step.speed;
-        v.t += step.advance;
+        v.t = trafficAdvanceT(tw, agents[i], step.advance);
 
-        // Bekleme süresi (kavşak önceliği) ve kilitlenme sayacı
+        // Bekleme süresi (kavşak önceliği) ve durma sayacı
         if (plan.requesting[i] && !plan.granted[i]) v.waitTime += simDt;
         else if (plan.committed[i] || !plan.requesting[i]) v.waitTime = 0;
         v.grantedPrev = plan.granted[i] === 1 || plan.committed[i] === 1;
         v.stuckTime = v.vel < 0.03 ? v.stuckTime + simDt : 0;
-        // Uzun kuyrukta sürünen araç (C:S tarzı kaybolma): yavaşça solup yeni yolculuğa doğar
-        if (v.vel < nominal * 0.35) v.slowTime += simDt;
-        else if (v.vel > nominal * 0.7) v.slowTime = Math.max(0, v.slowTime - simDt * 2);
-        if (v.slowTime > 26 && v.id !== followId && v.fadeOut === 0) v.fadeOut = 1;
 
         if (v.t >= v.endT) {
           this.parkVehicle(v, false);
           continue;
         }
-        if (v.stuckTime > 28 && v.id !== followId) {
-          // Kalıcı kilitlenme (ör. bitişik kavşak döngüsü): aracı sessizce yeniden doğur
-          this.parkVehicle(v, true);
-          continue;
+        // Hedefinin önü dolu: varmış say, yavaşça kaybolsun
+        if (v.fadeOut === 0 && trafficArrived(v, v.stuckTime)) v.fadeOut = 1;
+        // Çıkışı uzun süre dolu: silmek yerine yeri olan başka bir çıkıştan dolaştır
+        if (v.detourIn > 0) v.detourIn -= simDt;
+        else if (plan.roomDirs[i]) {
+          v.detourIn = 3;
+          const { grid: dg, intersections } = this.game.state;
+          const route = v.path as SmartPathNode[];
+          let detour: SmartPathNode[] | null = null;
+          if (v.taxi) {
+            const r = planTaxiDetour(dg, intersections, { path: route, ...v.taxi }, v.pathIdx, plan.roomDirs[i], v.id);
+            if (r) {
+              detour = r.path;
+              v.taxi.pickupIdx = r.pickupIdx;
+              v.taxi.dropIdx = r.dropIdx;
+            }
+          } else {
+            detour = planTrafficDetour(dg, intersections, route, v.pathIdx, plan.roomDirs[i], v.id);
+          }
+          if (detour) {
+            v.path = detour;
+            v.pathIdx = 0;
+            v.ownPath = true;
+          }
         }
         let broken = false;
         while (v.t >= 1) {
@@ -7766,7 +8149,18 @@ export class ModernRenderer implements IModernRenderer {
       const laneB = this.vehicleLaneDist(road[toCell], v.slot);
       const lanePrev = this.vehicleLaneDist(road[fromCell], v.prevSlot);
       const laneNext = this.vehicleLaneDist(road[toCell], v.nextSlot);
-      trafficVehiclePose(v.gx, v.gy, v.dirCode, v.t, v.prevDir, v.nextDir, lanePrev, laneA, laneB, laneNext, pose);
+      ringLeg.id = v.id;
+      ringLeg.from = fromCell;
+      ringLeg.to = toCell;
+      ringLeg.dir = v.dirCode;
+      ringLeg.nextDir = v.nextDir;
+      ringLeg.prevDir = v.prevDir;
+      ringLeg.slot = v.slot;
+      ringLeg.nextSlot = v.nextSlot;
+      ringLeg.t = v.t;
+      if (!trafficRoundaboutPose(tw, ringLeg, v.gx, v.gy, pose)) {
+        trafficVehiclePose(v.gx, v.gy, v.dirCode, v.t, v.prevDir, v.nextDir, lanePrev, laneA, laneB, laneNext, pose);
+      }
       const fx = pose.x;
       const fy = pose.y;
 
@@ -7774,7 +8168,7 @@ export class ModernRenderer implements IModernRenderer {
       let inTunnel = false;
       if (roadElev) {
         // Kot farkındalıklı yükseklik: köprü/viyadük tabliyesi, tünel ve katlı geçit altı (üst tabliye örter)
-        vehicleRoadLift(grid, fromCell, toCell, v.t, this.vehicleLiftScratch);
+        vehicleRoadLift(grid, fromCell, toCell, v.t, this.vehicleLiftScratch, fx, fy);
         liftPx = this.vehicleLiftScratch.liftPx;
         inTunnel = this.vehicleLiftScratch.inTunnel;
       }
@@ -8112,7 +8506,11 @@ export class ModernRenderer implements IModernRenderer {
       pop > 0
         ? clamp(Math.round(8 + pop / 14), 8, 165)
         : Math.min(8, Math.floor(this.game.state.buildings.length * 1.5));
-    const targetCount = clamp(Math.round(baseTarget * nightScale * weatherScale), 0, Math.min(165, poolLen * 2));
+    const targetCount = clamp(
+      Math.round(baseTarget * nightScale * weatherScale * this.quality.pedestrians),
+      0,
+      Math.min(165, poolLen * 2),
+    );
 
     while (this.pedestrians.length < targetCount) {
       const p = this.spawnPedestrian();
@@ -8294,7 +8692,7 @@ export class ModernRenderer implements IModernRenderer {
 
     // Araç ön farları + kırmızı arka stop ışıkları: tek paylaşılan parıltı atlası + pooled Sprite (1 draw call!)
     let used = 0;
-    const maxLitVehicles = 120;
+    const maxLitVehicles = this.quality.headlights;
     let litVehCount = 0;
     const pushHeadlights = (screenX: number, screenY: number, dir: VehicleDir, braking = false) => {
       if (litVehCount >= maxLitVehicles) return;
@@ -8380,6 +8778,13 @@ export class ModernRenderer implements IModernRenderer {
     return { edge, bothSides: false, median: false, highway: false };
   };
 
+  /** Viyadük lambasının (gx, gy) noktasında zeminden yüksekliği; zemin lambasında 0. */
+  private lampDeckLift(spot: LampSpot, gx = spot.gx, gy = spot.gy): number {
+    if (!spot.elevated) return 0;
+    const grid = this.game.state.grid;
+    return deckField.surfaceZAt(grid, spot.cellY * grid.w + spot.cellX, gx, gy) - terrainField.zAt(gx, gy);
+  }
+
   /**
    * Yollar boyunca düzenli aralıklı sokak lambası direkleri (gündüz de görünür). Direkler nesne katmanına
    * izometrik derinlik zIndex'iyle eklenir → önündeki binalar doğru örter. Yalnızca yol ağı değiştiğinde veya
@@ -8390,7 +8795,7 @@ export class ModernRenderer implements IModernRenderer {
     const c = this.cachedLampGrid;
     const covered =
       !!c && vis.minX >= c.minX && vis.maxX <= c.maxX && vis.minY >= c.minY && vis.maxY <= c.maxY;
-    const sig = `${this.lastRoadGridHash}|${hide ? 1 : 0}`;
+    const sig = `${this.lastRoadGridHash}|${deckField.version}|${terrainField.signature}|${hide ? 1 : 0}`;
     if (covered && sig === this.lastLampSig) return;
     this.lastLampSig = sig;
 
@@ -8460,7 +8865,7 @@ export class ModernRenderer implements IModernRenderer {
       const ptex = spot.kind === 'median' ? tex.median : spot.kind === 'highway' ? tex.highway : tex.street;
       if (sp.texture !== ptex) sp.texture = ptex;
       sp.anchor.set(spot.kind === 'median' ? tex.medianAnchorX : tex.sideAnchorX, tex.anchorY);
-      const lift = spot.elevated ? roadElevLiftPx(this.game.state.grid.roadElev[spot.cellY * this.game.state.grid.w + spot.cellX]) : 0;
+      const lift = this.lampDeckLift(spot);
       sp.position.set(isoX(spot.gx, spot.gy), isoY(spot.gx, spot.gy) - lift);
       sp.scale.set(spot.armRight ? tex.texScale : -tex.texScale, tex.texScale);
       const z = spot.cellX + spot.cellY + 2 - 0.05;
@@ -8609,6 +9014,7 @@ export class ModernRenderer implements IModernRenderer {
     // --- 2) Cephe pencereleri, vitrinler ve bina ışık havuzları ---
     let used = 0;
     const MAX_WINDOW_SPRITES = 5200;
+    const fullGlow = this.quality.glow;
     const put = (
       t: Texture,
       x: number,
@@ -8654,7 +9060,7 @@ export class ModernRenderer implements IModernRenderer {
             : b.maxWorkers > 0
               ? b.workers / b.maxWorkers
               : 1;
-        const effective = occBase * darkness * (0.5 + 0.5 * clamp(fillRaw, 0, 1));
+        const effective = occBase * darkness * (0.5 + 0.5 * clamp(fillRaw, 0, 1)) * this.quality.windows;
         const depth = b.x + b.w + b.y + b.h;
         const lvl = clamp(Math.round(b.level), 1, 5);
         const isLow = b.zone === 'res_low' || b.zone === 'com_low';
@@ -8759,14 +9165,14 @@ export class ModernRenderer implements IModernRenderer {
                     ? SIGN_TINTS[Math.floor(lightHash(b.id, side, 71) * SIGN_TINTS.length)]
                     : tints[Math.floor(lightHash(b.id, side, 73) * tints.length)];
                 put(tex.storefront, px, py, stripW / (tex.storeW * cosK), stripH / tex.storeH, skewY, signTint, 0.8);
-                put(tex.pool, px + dir * 4, g.botY - dist * g.slope + 5, (span * 1.2) / tex.poolSize, (span * 0.5) / tex.poolSize, 0, 0xffd9a0, 0.3);
+                if (fullGlow) put(tex.pool, px + dir * 4, g.botY - dist * g.slope + 5, (span * 1.2) / tex.poolSize, (span * 0.5) / tex.poolSize, 0, 0xffd9a0, 0.3);
               }
             }
           }
 
           // Yanık penceresi olan cepheye hafif iç-ışık taşması (sıcak duvar parıltısı)
           const litOnFacade = used - facadeStart;
-          if (litOnFacade > 0 && used < MAX_WINDOW_SPRITES) {
+          if (fullGlow && litOnFacade > 0 && used < MAX_WINDOW_SPRITES) {
             const dist = span * 0.5;
             const gh = wallH * 0.9;
             put(
@@ -8832,7 +9238,7 @@ export class ModernRenderer implements IModernRenderer {
         if (s.cellX < minX || s.cellX > maxX || s.cellY < minY || s.cellY > maxY) continue;
         // Fotosel kademeli yanma: her lambanın kendi eşiği
         if (s.seed * 0.55 > lampLight) continue;
-        const lift = s.elevated ? roadElevLiftPx(grid.roadElev[s.cellY * w + s.cellX]) : 0;
+        const lift = this.lampDeckLift(s);
         const depth = s.cellX + s.cellY + 2 - 0.05;
         const footX = isoX(s.gx, s.gy);
         const footY = isoY(s.gx, s.gy) - lift;
@@ -8847,7 +9253,7 @@ export class ModernRenderer implements IModernRenderer {
           const pgx = p === 0 ? s.poolGx : s.pool2Gx;
           const pgy = p === 0 ? s.poolGy : s.pool2Gy;
           const px = isoX(pgx, pgy);
-          const py = isoY(pgx, pgy) - lift;
+          const py = isoY(pgx, pgy) - this.lampDeckLift(s, pgx, pgy);
           if (!occ.isOccluded(px, py, depth)) {
             putLamp(tex.pool, px, py, (poolR * 2) / tex.poolSize, poolR / tex.poolSize, lampTint, poolA);
           }
@@ -8855,7 +9261,7 @@ export class ModernRenderer implements IModernRenderer {
           const hx = footX + armSign * head.dx;
           const hy = footY + head.dy;
           if (!occ.isOccluded(hx, hy, depth)) {
-            putLamp(tex.glow, hx, hy + 1, 17 / tex.glowSize, 13 / tex.glowSize, lampTint, 0.3);
+            if (fullGlow) putLamp(tex.glow, hx, hy + 1, 17 / tex.glowSize, 13 / tex.glowSize, lampTint, 0.3);
             putLamp(tex.bulb, hx, hy + 0.5, 9.5 / tex.bulbSize, 7 / tex.bulbSize, mixColor(lampTint, 0xffffff, 0.55), 0.95);
           }
         }
@@ -8863,7 +9269,7 @@ export class ModernRenderer implements IModernRenderer {
         // Kavşaklarda daha güçlü merkez aydınlatması
         if (s.junction) {
           const jx = isoX(s.cellX + 0.5, s.cellY + 0.5);
-          const jy = isoY(s.cellX + 0.5, s.cellY + 0.5) - lift;
+          const jy = isoY(s.cellX + 0.5, s.cellY + 0.5) - this.lampDeckLift(s, s.cellX + 0.5, s.cellY + 0.5);
           if (!occ.isOccluded(jx, jy, depth)) {
             putLamp(tex.pool, jx, jy, 72 / tex.poolSize, 36 / tex.poolSize, hw ? 0xe9f1ff : 0xffe3b4, 0.38);
           }
@@ -8948,6 +9354,30 @@ export class ModernRenderer implements IModernRenderer {
         if (p < 0.05) return null;
         const col = mixColor(0xc78030, 0xb5345c, clamp(p * 1.2, 0, 1));
         return { color: col, alpha: 0.22 + p * 0.46 };
+      }
+      case 'water_pollution': {
+        const wq = this.game.state.waterQuality;
+        if (grid.terrain[idx] === TERRAIN_WATER) {
+          const p = wq ? wq.pol[idx] / 255 : 0;
+          const col = p < 0.25 ? mixColor(0x2f8fe0, 0xb8a13a, p * 4) : mixColor(0xb8a13a, 0x6b3a16, (p - 0.25) / 0.75);
+          return { color: col, alpha: 0.34 + Math.min(0.44, p * 0.9) };
+        }
+        // Karada: binaların musluk suyu
+        const id = grid.occ[idx];
+        if (id < 0) return null;
+        if (this.wqMapTick !== this.game.state.tick) {
+          this.wqMapTick = this.game.state.tick;
+          this.wqBuildings.clear();
+          for (const o of this.game.state.buildings) this.wqBuildings.set(o.id, o);
+        }
+        const b = this.wqBuildings.get(id);
+        if (!b || !b.watered || b.defId === 'sewage_outfall') return null;
+        const wp = b.waterPol ?? 0;
+        return wp >= 18
+          ? { color: 0xa8501c, alpha: 0.62 }
+          : wp >= 8
+            ? { color: 0xd8b53a, alpha: 0.44 }
+            : { color: 0x3aa7d8, alpha: 0.3 };
       }
       case 'noise': {
         const n = clamp(grid.noise[idx] / 100, 0, 1);
@@ -9217,6 +9647,11 @@ export class ModernRenderer implements IModernRenderer {
     const previewLevelOf = (c: { level?: number }): number =>
       p.kind === 'road' ? (c.level ?? p.roadLevel ?? 0) : 0;
     let previewMaxLift = 0;
+    // Önizleme tabliyesi yapıldığında duracağı mutlak yükseklikte çizilir
+    const previewZ =
+      p.kind === 'road' && cells.some((c) => previewLevelOf(c) > 0)
+        ? plannedDeckZ(this.game.state.grid, cells, p.roadLevel ?? 0)
+        : null;
 
     for (let i = 0; i < cells.length; i++) {
       const c = cells[i];
@@ -9231,7 +9666,8 @@ export class ModernRenderer implements IModernRenderer {
 
       if (p.kind === 'road' && cellLevel > 0) {
         // Köprü / viyadük önizlemesi: zemin ayak rehberi + kot yüksekliğinde tabliye (kademe rengi)
-        const lift = cellLevel * VIADUCT_LIFT_PX;
+        const deckZ = previewZ ? previewZ[i] : terrainField.zCell(c.x, c.y) + cellLevel * VIADUCT_LIFT_PX;
+        const lift = deckZ - terrainField.zCell(c.x, c.y);
         if (lift > previewMaxLift) previewMaxLift = lift;
         const tint = roadLevelTint(cellLevel);
         const colFill = c.valid ? tint : ACCENT_CRIMSON;
@@ -9245,13 +9681,13 @@ export class ModernRenderer implements IModernRenderer {
         const ins = 0.04;
         g.poly([
           isoX(c.x + ins, c.y + ins),
-          isoY(c.x + ins, c.y + ins) - lift,
+          flatIsoY(c.x + ins, c.y + ins) - deckZ,
           isoX(c.x + 1 - ins, c.y + ins),
-          isoY(c.x + 1 - ins, c.y + ins) - lift,
+          flatIsoY(c.x + 1 - ins, c.y + ins) - deckZ,
           isoX(c.x + 1 - ins, c.y + 1 - ins),
-          isoY(c.x + 1 - ins, c.y + 1 - ins) - lift,
+          flatIsoY(c.x + 1 - ins, c.y + 1 - ins) - deckZ,
           isoX(c.x + ins, c.y + 1 - ins),
-          isoY(c.x + ins, c.y + 1 - ins) - lift,
+          flatIsoY(c.x + ins, c.y + 1 - ins) - deckZ,
         ])
           .fill({ color: colFill, alpha: c.valid ? 0.34 : 0.42 })
           .stroke({ width: c.crossing ? 2.8 : 2.2, color: colStroke, alpha: 0.96 });
@@ -9487,6 +9923,23 @@ export class ModernRenderer implements IModernRenderer {
   private toFollowedVehicle(v: VehicleAgent): ModernFollowedVehicle {
     // Rol ve üretilmiş güzergâh etiketleri etkin dilde yeniden yazılır (dil değişimi anında yansır)
     const meta = buildVehicleMeta(v.id, v.kind);
+    if (v.taxi && v.kind === 'taxi') {
+      const phase = v.pathIdx < v.taxi.pickupIdx ? 'pickup' : v.pathIdx < v.taxi.dropIdx ? 'ride' : 'back';
+      const stand = catText('bld', 'taxi_depot');
+      const from = v.originLabel ? catText('bld', v.originLabel) : stand;
+      const to = v.destLabel ? catText('bld', v.destLabel) : stand;
+      return {
+        id: v.id,
+        kind: 'taxi',
+        citizenName: v.citizenName,
+        roleLabel: t(`ctrl.follow.role.taxi.${phase}`),
+        originLabel: phase === 'pickup' ? stand : phase === 'ride' ? from : to,
+        destLabel: phase === 'pickup' ? from : phase === 'ride' ? to : stand,
+        speedKmh: v.speedKmh,
+        gx: Math.round(v.curGx * 10) / 10,
+        gy: Math.round(v.curGy * 10) / 10,
+      };
+    }
     return {
       id: v.id,
       kind: v.kind,
@@ -9776,7 +10229,7 @@ export class ModernRenderer implements IModernRenderer {
     const pipeView = this.isPipeViewActive();
 
     // Yağmurda görünür yollarda hafif ıslak parlama (~8Hz, sıfır GC)
-    if (cond === 'rain' && !pipeView && this.roadCells.length > 0) {
+    if (cond === 'rain' && !pipeView && this.roadCells.length > 0 && this.quality.level !== 'low') {
       this.wetSheenTimer += dt;
       if (this.wetSheenTimer >= 0.12) {
         this.wetSheenTimer = 0;
@@ -9812,7 +10265,7 @@ export class ModernRenderer implements IModernRenderer {
         }
       }
 
-      const activeCount = isStorm ? this.rainCount : 118;
+      const activeCount = Math.round((isStorm ? this.rainCount : 118) * this.quality.weather);
       const slant = isStorm ? 0.26 : 0.18;
       const speedScale = isStorm ? 1.32 : 1.0;
 
@@ -9842,7 +10295,8 @@ export class ModernRenderer implements IModernRenderer {
       // Soğuk kış atmosferi
       g.rect(0, 0, vw, vh).fill({ color: 0xdbeafe, alpha: 0.08 });
 
-      for (let i = 0; i < this.snowCount; i++) {
+      const flakes = Math.round(this.snowCount * this.quality.weather);
+      for (let i = 0; i < flakes; i++) {
         const drift = Math.sin(this.elapsed * 0.95 + this.snowPhase[i]) * 0.018;
         let sxN = this.snowX[i] + drift * animDt;
         let syN = this.snowY[i] + this.snowSpeed[i] * animDt;
@@ -9861,7 +10315,8 @@ export class ModernRenderer implements IModernRenderer {
     } else if (cond === 'fog') {
       // Yumuşak yarı saydam katmanlı sabah sisi
       g.rect(0, 0, vw, vh).fill({ color: 0xd8e3ee, alpha: 0.14 });
-      for (let i = 0; i < 4; i++) {
+      const banks = Math.max(1, Math.round(4 * this.quality.weather));
+      for (let i = 0; i < banks; i++) {
         const phase = this.elapsed * (0.045 + i * 0.012) + i * 1.9;
         const cx = ((Math.sin(phase) * 0.35 + 0.5) * vw);
         const cy = (0.18 + i * 0.22) * vh + Math.cos(phase * 0.8) * 18;
@@ -9902,7 +10357,7 @@ export class ModernRenderer implements IModernRenderer {
       const shimmer = Math.sin(t * 2.4 + x * 0.9 + y * 0.7);
       if (shimmer < 0.2) continue;
 
-      const liftY = roadElev ? roadElevLiftPx(roadElev[idx]) : 0;
+      const liftY = roadElev && isElevatedRoadCode(roadElev[idx]) ? deckField.surfaceZ(grid, idx, 0) - terrainField.zCell(x, y) : 0;
       const px = isoX(x + 0.5, y + 0.5);
       const py = isoY(x + 0.5, y + 0.5) - liftY;
       const len = 5 + shimmer * 5;

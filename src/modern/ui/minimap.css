@@ -1,0 +1,43 @@
+/* Kentora — mini harita (sağ alt; yeri Minimap.tsx içinde panellere göre hesaplanır) */
+.mod-minimap {
+  position: fixed;
+  right: 12px;
+  bottom: 92px;
+  width: 184px;
+  height: 184px;
+  z-index: 23;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: crosshair;
+  overflow: hidden;
+  background: var(--mod-bg-solid);
+  border: 1px solid var(--mod-line-hi);
+  border-radius: 10px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+}
+
+.mod-minimap canvas,
+.mod-minimap svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.mod-minimap canvas {
+  image-rendering: pixelated;
+}
+
+.mod-minimap polygon {
+  fill: rgba(255, 255, 255, 0.1);
+  stroke: #fff;
+  stroke-width: 1.5;
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.9));
+}
+
+/* Katman açıklaması mini haritanın üstüne çıkar */
+.modern-root.mm-shown .mod-legend-chip,
+.modern-root.mm-shown .mod-legend-chip.with-subtray {
+  bottom: var(--mm-top);
+}

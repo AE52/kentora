@@ -1,5 +1,6 @@
 // Kentora — Elektrik, Su & Kanalizasyon Şebekeleri ve Hizmet/Çevre Alanları.
 
+import { applyCrimeLandValue } from './emergencies';
 import {
   BUILDING_CATALOG,
   ROAD_CATALOG,
@@ -1063,7 +1064,8 @@ export function recomputeTrafficStats(state: ModernCityState, rescanRoadGrid = f
       if (b.powered && b.watered && b.sewaged) emergHubs++;
     } else if (def.category === 'transit') {
       if (b.powered && b.watered && b.sewaged) {
-        transitHubVehicles += b.defId === 'taxi_depot' ? 5 : 3;
+        // Taksi sayısı filodan gelir (taxi.ts)
+        if (b.defId !== 'taxi_depot') transitHubVehicles += 3;
         if (b.defId === 'cargo_station') cargoStations++;
       }
     }
@@ -1079,7 +1081,7 @@ export function recomputeTrafficStats(state: ModernCityState, rescanRoadGrid = f
   }
 
   const transitCarReduction = Math.min(0.35, totalRidership / Math.max(200, state.pop * 1.4));
-  const rawCars = Math.round((state.pop * 0.14 + comCount * 2.2) * (1 - transitCarReduction));
+  const rawCars = Math.round((state.pop * 0.14 + comCount * 2.2) * (1 - transitCarReduction) * (1 - (state.taxi?.carCut ?? 0)));
   const truckReduction = Math.min(0.4, cargoStations * 0.18);
   const rawTrucks = Math.round((indCount * 2.5 + comCount * 0.6) * (1 - truckReduction));
 
@@ -1087,7 +1089,7 @@ export function recomputeTrafficStats(state: ModernCityState, rescanRoadGrid = f
     flowPct,
     activeCars: Math.max(0, rawCars),
     activeTrucks: Math.max(0, rawTrucks),
-    activeTransit: lineVehicles + transitHubVehicles,
+    activeTransit: lineVehicles + transitHubVehicles + (state.taxi?.fleet ?? 0),
     activeEmergency: emergHubs * 2,
     congestedTiles,
   };
@@ -1707,6 +1709,9 @@ export function recomputeCityFields(state: ModernCityState): void {
     }
   }
 
+  // Çözülmeyen suçların yerel arazi değeri kaybı
+  applyCrimeLandValue(state);
+
   // Mahalle politikalarının karo bazlı etkileri + 0..100 kesin sınırlandırma + arazi değeri
   const stormTrafficMult = state.activeDisaster?.kind === 'storm' ? 1.12 : 1;
   let lvSum = 0;
@@ -2175,7 +2180,8 @@ export function sampleCityTrips(state: ModernCityState, count: number): SmartCit
     } else if (b.zone === 'ind') {
       industrial.push(anchor);
     } else if (def.category === 'health' || def.category === 'fire' || def.category === 'police') {
-      emergencies.push(anchor);
+      // İtfaiye ve polis yalnız gerçek olaylara çıkar (emergencies.ts); gündelik siren trafiği ambulanslarındır
+      if (def.category === 'health') emergencies.push(anchor);
       schoolsAndServices.push(anchor);
     } else if (
       def.category === 'education' ||

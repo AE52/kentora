@@ -12,8 +12,11 @@ saklanır.
 - **İmar:** konut, ticaret, sanayi ve ofis bölgeleri; talebe göre büyüyen ve seviye atlayan binalar.
 - **Altyapı:** **elektrik** santralleri ve iletim hatları, **su** pompaları, **kanalizasyon** ve arıtma; elektrik
   açığında öncelikli ve dönüşümlü kesintiler.
+- **Su kirliliği:** arıtmasız deşarj suda yayılır; yakındaki pompa kirli su çeker. Yerleştirirken beklenen kalite yazar.
 - **Hizmetler:** sağlık, itfaiye, polis, eğitim, çöp toplama, parklar ve meydanlar.
+- **Yangın ve suç:** itfaiye ve polis ekipleri olay yerine yol ağından gider; geciken yangın yayılır, bina yıkılır.
 - **Toplu taşıma:** otobüs, tramvay, metro ve tren hatları; duraklar, aktarma noktaları ve yolcu sayıları.
+- **Taksi:** her taksi durağı, toplu taşımanın zayıf olduğu mahallelere araç çıkarır ve ücret geliri getirir.
 - **Trafik:** şerit takibi yapan araçlar, kavşaklarda kuyruk ve geçiş hakkı, trafik yoğunluğu katmanı.
 - **Bütçe:** bölge bazlı vergiler, hizmet giderleri, gelir-gider dengesi ve krediler.
 - **Mahalle politikaları:** semtler oluşturup her birine ayrı politikalar uygula.

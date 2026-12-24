@@ -258,6 +258,8 @@ export interface CustomMapGridLayers {
   road?: Uint8Array;
   roadDir?: Uint8Array;
   roadElev?: Uint8Array;
+  roadX?: Uint8Array;
+  roadXMeta?: Uint8Array;
   externals?: ModernExternalConnections;
   curves?: ModernRoadCurve[];
 }
@@ -348,6 +350,14 @@ export function hydrateCustomModernMap(
   }
   if (layers.roadElev && layers.roadElev.length >= len) {
     grid.roadElev.set(layers.roadElev.subarray(0, len));
+  }
+  // İkinci yol katmanı (katlı kesişim) yalnızca altında ana yol varsa anlamlıdır
+  if (layers.roadX && layers.roadXMeta && layers.roadX.length >= len && layers.roadXMeta.length >= len) {
+    for (let i = 0; i < len; i++) {
+      if (grid.road[i] === 0 || layers.roadX[i] === 0) continue;
+      grid.roadX[i] = layers.roadX[i];
+      grid.roadXMeta[i] = layers.roadXMeta[i];
+    }
   }
 
   const curves: ModernRoadCurve[] = Array.isArray(layers.curves)

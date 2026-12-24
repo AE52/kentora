@@ -1,0 +1,76 @@
+/* Kentora — hedefler ve başarımlar çekmecesi */
+.mod-prog-tabs {
+  display: flex;
+  gap: 4px;
+}
+
+.mod-prog-tabs button {
+  flex: 1;
+}
+
+.mod-prog-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--mod-sub);
+}
+
+.mod-prog-note.warn {
+  color: #ffd27a;
+}
+
+.mod-prog-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mod-prog-bar .mod-progress-track {
+  flex: 1;
+}
+
+.mod-prog-bar span {
+  font-size: 11px;
+  color: var(--mod-sub);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mod-prog-reward {
+  font-size: 12px;
+  font-weight: 700;
+  color: #ffd27a;
+}
+
+button.mod-prog-swap {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 6px;
+  flex: none;
+}
+
+.mod-ms-item.mod-ach {
+  display: grid;
+  grid-template-columns: 30px 1fr;
+  align-items: start;
+  gap: 8px;
+}
+
+.mod-ach > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mod-ach-icon {
+  font-size: 21px;
+  line-height: 1.2;
+  text-align: center;
+  filter: grayscale(1);
+  opacity: 0.55;
+}
+
+.mod-ach.done .mod-ach-icon {
+  filter: none;
+  opacity: 1;
+}

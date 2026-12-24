@@ -12,9 +12,10 @@ import {
   roadElevCodeOnLayer,
   roadElevLiftPx,
   roadLayerOnAxis,
-  roadLiftPxOnAxis,
+  isElevatedRoadCode,
 } from '../sim/roadElevation';
 import type { ModernGrid } from '../sim/types';
+import { deckField } from './deckProfile';
 import { terrainField } from './modernTerrain';
 
 export { ROAD_LEVEL_PX, ROAD_MAX_LIFT_PX };
@@ -33,13 +34,6 @@ export function terrainLiftPx(grid: ModernGrid, gx: number, gy: number): number 
   return terrainField.zAt(gx + 0.5, gy + 0.5);
 }
 
-/** Komşu (nx,ny) karosundaki yolun, (x,y)→(nx,ny) adımı ekseninde ekran yüksekliği. */
-export function neighborRoadLiftPx(grid: ModernGrid, x: number, y: number, nx: number, ny: number): number {
-  if (nx < 0 || ny < 0 || nx >= grid.w || ny >= grid.h) return 0;
-  const axis = nx !== x ? AXIS_EW : AXIS_NS;
-  return roadLiftPxOnAxis(grid, ny * grid.w + nx, axis);
-}
-
 export interface VehicleLiftResult {
   liftPx: number;
   inTunnel: boolean;
@@ -48,6 +42,8 @@ export interface VehicleLiftResult {
 /**
  * Araç `fromCell → toCell` adımında `t` (0..1) konumundayken ekran yüksekliği ve tünel içi bilgisi.
  * Katlı kesişim karosunda araç hareket ekseninin katmanını (üst geçit / alt yol) kullanır.
+ * Sonuç, aracın bulunduğu (gx, gy) noktasındaki (yoksa şerit ortasındaki) zemine göredir; tabliyenin mutlak
+ * yüksekliği deckField'den gelir, böylece araç vadinin üstündeki düz köprüden ayrılmaz.
  */
 export function vehicleRoadLift(
   grid: ModernGrid,
@@ -55,6 +51,8 @@ export function vehicleRoadLift(
   toCell: number,
   t: number,
   out: VehicleLiftResult,
+  gx?: number,
+  gy?: number,
 ): VehicleLiftResult {
   const w = grid.w;
   const axis = fromCell === toCell ? -1 : Math.abs(toCell - fromCell) === 1 && Math.floor(toCell / w) === Math.floor(fromCell / w) ? AXIS_EW : AXIS_NS;
@@ -81,7 +79,21 @@ export function vehicleRoadLift(
       if (roadElevLiftPx(xCode) > roadElevLiftPx(t < 0.36 ? codeA : codeB)) out.inTunnel = true;
     }
   }
-  out.liftPx = out.inTunnel ? 0 : roadElevLiftPx(codeA) * (1 - t) + roadElevLiftPx(codeB) * t;
+  if (out.inTunnel || (!isElevatedRoadCode(codeA) && !isElevatedRoadCode(codeB))) {
+    out.liftPx = 0;
+    return out;
+  }
+  if (!deckField.ready(grid)) {
+    out.liftPx = roadElevLiftPx(codeA) * (1 - t) + roadElevLiftPx(codeB) * t;
+    return out;
+  }
+  const za = axis < 0 ? deckField.surfaceZ(grid, fromCell, 0) : deckField.surfaceZOnAxis(grid, fromCell, axis);
+  const zb = axis < 0 ? za : deckField.surfaceZOnAxis(grid, toCell, axis);
+  const ax = fromCell % w;
+  const ay = (fromCell - ax) / w;
+  const bx = toCell % w;
+  const by = (toCell - bx) / w;
+  out.liftPx = za + (zb - za) * t - terrainField.zAt(gx ?? ax + 0.5 + (bx - ax) * t, gy ?? ay + 0.5 + (by - ay) * t);
   return out;
 }
 

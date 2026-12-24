@@ -1,6 +1,11 @@
 // Kentora — Saf ve deterministik veri modeli.
 
 import type { TMsg } from '../i18n/i18n';
+import type { ModernTutorialState } from '../tutorial/tutorial';
+import type { ModernGoalsState } from './goals';
+import type { IncidentKind, ModernEmergencyState } from './emergencies';
+import type { ModernTaxiState } from './taxi';
+import type { ModernWaterQuality } from './waterQuality';
 
 export type ModernMapId = 'marmar_koyu' | 'dicleyaka' | 'bozdag';
 
@@ -43,6 +48,7 @@ export type ModernOverlay =
   | 'traffic'
   | 'land_value'
   | 'pollution'
+  | 'water_pollution'
   | 'noise'
   | 'wind'
   | 'resources'
@@ -63,7 +69,9 @@ export type ModernAlertKind =
   | 'no_customers'
   | 'high_tax'
   | 'garbage'
-  | 'unhappy';
+  | 'unhappy'
+  | 'dirty_water'
+  | IncidentKind;
 
 export type ModernTaxZoneKey = 'res' | 'com' | 'ind' | 'office';
 
@@ -228,6 +236,9 @@ export interface ModernCustomMapData {
   road?: string;
   roadDir?: string;
   roadElev?: string;
+  /** Katlı kesişimlerin ikinci yolu (üst/alt geçit); eski haritalarda yoktur. */
+  roadX?: string;
+  roadXMeta?: string;
   externals?: ModernExternalConnections;
   curves?: ModernRoadCurve[];
 }
@@ -316,6 +327,10 @@ export interface ModernBuilding {
   spriteOverride?: string;
   redevelopTargetZone?: Exclude<ModernZoneType, 'none'>;
   redevelopDaysLeft?: number;
+  /** Yangından kalan, zamanla onarılan hasar (0..100). */
+  fireDamage?: number;
+  /** Musluk suyunun (kıyı pompasında: çekilen suyun) kirliliği, 0..100. */
+  waterPol?: number;
 }
 
 export interface ModernCurvePoint {
@@ -593,8 +608,18 @@ export interface ModernCityState {
   activeDisaster: ModernDisasterState | null;
   utilityDeficits?: ModernUtilityDeficits;
   powerBlackout?: ModernPowerBlackout;
+  /** Yangın ve suç olayları (eski kayıtlarda yok; ilk günde kurulur). */
+  emergencies?: ModernEmergencyState;
+  /** Su kirliliği (eski kayıtlarda yok; ilk hesapta kurulur). */
+  waterQuality?: ModernWaterQuality;
+  /** Taksi durakları, filo ve aylık yolcu/gelir (durak yoksa tanımsız). */
+  taxi?: ModernTaxiState;
   /** Boş imarlı karoların neden bina almadığının günlük özeti (kaydedilmez, her gün yeniden hesaplanır). */
   zoneGrowth?: ModernZoneGrowth;
+  /** Şehir hedefleri (bkz. sim/goals.ts). */
+  goals?: ModernGoalsState;
+  /** Öğretici ilerlemesi (bkz. tutorial/tutorial.ts). */
+  tutorial?: ModernTutorialState;
 }
 
 /** İmar büyümesini engelleyen nedenler — oyuncuya "şehir neden büyümüyor?" sorusunun cevabı. */

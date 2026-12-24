@@ -25,6 +25,7 @@ export type ModernSfxId =
   | 'milestone'
   | 'photo'
   | 'disaster'
+  | 'siren'
   | 'error'
   | 'undo';
 
@@ -66,6 +67,7 @@ const SFX_COOLDOWN_MS: Record<ModernSfxId, number> = {
   milestone: 700,
   photo: 180,
   disaster: 850,
+  siren: 1500,
   error: 110,
   undo: 55,
 };
@@ -1106,6 +1108,9 @@ export class ModernSoundEngine {
         case 'disaster':
           this.sfxDisaster(ctx, dest, t);
           break;
+        case 'siren':
+          this.sfxSiren(ctx, dest, t);
+          break;
         case 'error':
           this.sfxError(ctx, dest, t);
           break;
@@ -1616,6 +1621,23 @@ export class ModernSoundEngine {
         attack: 0.035,
         dur: 0.28,
         gain: 0.095,
+      });
+    }
+  }
+
+  // 12b. Uzaktan duyulan iki tonlu siren (yangın / suç bildirimi)
+  private sfxSiren(ctx: AudioContext, dest: AudioNode, t: number): void {
+    for (let k = 0; k < 4; k++) {
+      const hz = k % 2 === 0 ? 440 : 587.33;
+      this.playTone(ctx, dest, {
+        type: 'triangle',
+        fStart: hz,
+        fEnd: hz,
+        start: t + k * 0.26,
+        attack: 0.03,
+        dur: 0.25,
+        gain: 0.075,
+        lowpassHz: 1100,
       });
     }
   }

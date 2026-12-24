@@ -1,0 +1,183 @@
+/* Yangın / suç bildirim şeridi ve istatistik kartı */
+.mod-em-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+button.mod-em-chip.mod-em-chip {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 5px 11px 5px 9px;
+  border-radius: 999px;
+  border: 1px solid #ff7a3c;
+  background: linear-gradient(135deg, rgba(84, 32, 14, 0.95), rgba(38, 20, 20, 0.95));
+  color: #ffe6d8;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+button.mod-em-chip.mod-em-chip:hover {
+  filter: brightness(1.16);
+}
+
+button.mod-em-chip.mod-em-chip:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+button.mod-em-chip.mod-em-chip.crime {
+  border-color: #5b9dff;
+  background: linear-gradient(135deg, rgba(20, 42, 84, 0.95), rgba(18, 24, 44, 0.95));
+  color: #dfeaff;
+}
+
+button.mod-em-chip.mod-em-chip.ok {
+  border-color: var(--mod-sage);
+  background: rgba(19, 40, 38, 0.95);
+  color: #c8ffee;
+}
+
+button.mod-em-chip.mod-em-chip.bad {
+  border-color: var(--mod-danger);
+  background: rgba(52, 18, 28, 0.95);
+  color: #ffd4dc;
+}
+
+.mod-em-status {
+  font-weight: 500;
+  opacity: 0.92;
+}
+
+.mod-em-dmg {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.32);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.mod-em-go {
+  opacity: 0.75;
+}
+
+.mod-em-more {
+  font-size: 11px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--mod-bg);
+  color: var(--mod-sub);
+}
+
+.mod-em-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mod-em-table th {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--mod-muted);
+}
+
+.mod-em-table th,
+.mod-em-table td {
+  padding: 2.5px 4px;
+  text-align: right;
+}
+
+.mod-em-table td:first-child {
+  text-align: left;
+  padding-left: 12px;
+  color: var(--mod-sub);
+}
+
+.mod-em-table tr.head td {
+  font-weight: 700;
+  border-top: 1px solid var(--mod-line);
+}
+
+.mod-em-table tr.head td:first-child {
+  padding-left: 4px;
+  color: var(--mod-text);
+}
+
+.mod-em-table tr.bad td:not(:first-child) {
+  color: #ff9aa8;
+}
+
+.mod-em-chart-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--mod-sub);
+}
+
+.mod-em-chart-head i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-left: 6px;
+}
+
+.mod-em-chart-head i.fire,
+.mod-em-bars .fire {
+  background: #ff7a3c;
+}
+
+.mod-em-chart-head i.crime,
+.mod-em-bars .crime {
+  background: #5b9dff;
+}
+
+.mod-em-bars {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+  height: 48px;
+  border-bottom: 1px solid var(--mod-line-hi);
+}
+
+.mod-em-bars > div {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 1px;
+}
+
+.mod-em-bars span {
+  width: 42%;
+  max-width: 9px;
+  border-radius: 2px 2px 0 0;
+}
+
+/* Kirli su şeridi ve bilgi katmanı açıklaması */
+button.mod-em-chip.mod-em-chip.water {
+  border-color: #b9b23c;
+  background: linear-gradient(135deg, rgba(66, 60, 14, 0.95), rgba(34, 32, 18, 0.95));
+  color: #f6f0c4;
+}
+
+.mod-wq-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--mod-sub);
+}

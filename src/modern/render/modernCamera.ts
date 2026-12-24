@@ -1,5 +1,8 @@
 // Kentora — Üstel sönümlü 2:1 izometrik kamera denetleyicisi.
 import type { Container } from 'pixi.js';
+import { CAMERA_PAN_KEYS, isTypingTarget, normalizeKey } from '../shortcuts';
+
+const PAN_KEYS: ReadonlySet<string> = new Set(Object.values(CAMERA_PAN_KEYS).flat());
 
 export interface ModernWorldBounds {
   minX: number;
@@ -338,10 +341,11 @@ export class ModernCamera {
     // 3. WASD / Ok tuşları ile üstel sönümlü yumuşak kaydırma
     let ix = 0;
     let iy = 0;
-    if (this.keys.has('arrowleft') || this.keys.has('a')) ix += 1;
-    if (this.keys.has('arrowright') || this.keys.has('d')) ix -= 1;
-    if (this.keys.has('arrowup') || this.keys.has('w')) iy += 1;
-    if (this.keys.has('arrowdown') || this.keys.has('s')) iy -= 1;
+    const held = (names: readonly string[]): boolean => names.some((k) => this.keys.has(k));
+    if (held(CAMERA_PAN_KEYS.left)) ix += 1;
+    if (held(CAMERA_PAN_KEYS.right)) ix -= 1;
+    if (held(CAMERA_PAN_KEYS.up)) iy += 1;
+    if (held(CAMERA_PAN_KEYS.down)) iy -= 1;
 
     const hasInput = ix !== 0 || iy !== 0;
     if (hasInput) {
@@ -402,6 +406,52 @@ export class ModernCamera {
     const yHi = vh * 0.65 - b.minY * s;
     this.world.x = xLo <= xHi ? Math.min(xHi, Math.max(xLo, this.world.x)) : (xLo + xHi) * 0.5;
     this.world.y = yLo <= yHi ? Math.min(yHi, Math.max(yLo, this.world.y)) : (yLo + yHi) * 0.5;
+  }
+
+  // --- Dokunmatik gezinme (input/touchInput.ts çağırır) ---
+
+  private beginDirectMove(): void {
+    this.focusGoal = null;
+    this.followTargetZoom = null;
+    this.zoomAnchorScreen = null;
+    this.zoomAnchorWorld = null;
+    this.panVx = 0;
+    this.panVy = 0;
+    this.targetZoom = this.getZoom();
+    this.userPanInterrupted = true;
+  }
+
+  /** Haritayı parmakla birebir kaydır (CSS pikseli). */
+  panBy(dx: number, dy: number): void {
+    this.beginDirectMove();
+    this.world.x += dx;
+    this.world.y += dy;
+    this.clamp();
+    this.transformVersion++;
+  }
+
+  /** İki parmak: `from` altındaki dünya noktası `to` altında kalır, ölçek `scale` ile çarpılır. */
+  pinchBy(fromX: number, fromY: number, toX: number, toY: number, scale: number): void {
+    this.beginDirectMove();
+    const r = this.getCanvasRect();
+    const cur = Math.max(0.0001, this.world.scale.x);
+    const next = Math.max(this.minZoom, Math.min(this.maxZoom, cur * scale));
+    const wx = (fromX - r.left - this.world.x) / cur;
+    const wy = (fromY - r.top - this.world.y) / cur;
+    this.world.scale.set(next);
+    this.world.position.set(toX - r.left - wx * next, toY - r.top - wy * next);
+    this.targetZoom = next;
+    this.clamp();
+    this.transformVersion++;
+  }
+
+  /** Parmak kalkınca kalan hız; update() içindeki sönümle durur. */
+  fling(vx: number, vy: number): void {
+    const v = Math.hypot(vx, vy);
+    if (v < 60) return;
+    const k = Math.min(1, 1800 / v);
+    this.panVx = vx * k;
+    this.panVy = vy * k;
   }
 
   private onContextMenu = (e: Event): void => {
@@ -470,33 +520,15 @@ export class ModernCamera {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (!this.mounted) return;
-    if (
-      e.target instanceof HTMLInputElement ||
-      e.target instanceof HTMLTextAreaElement ||
-      e.target instanceof HTMLSelectElement ||
-      e.metaKey ||
-      e.ctrlKey ||
-      e.altKey
-    ) {
-      return;
-    }
-    const key = e.key.toLowerCase();
-    if (
-      key === 'w' ||
-      key === 'a' ||
-      key === 's' ||
-      key === 'd' ||
-      key === 'arrowup' ||
-      key === 'arrowdown' ||
-      key === 'arrowleft' ||
-      key === 'arrowright'
-    ) {
-      this.keys.add(key);
-    }
+    if (isTypingTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+    const key = normalizeKey(e);
+    // Odaktaki kaydırıcı ok tuşlarını kendisi kullanır
+    if (key.startsWith('arrow') && e.target instanceof HTMLInputElement) return;
+    if (PAN_KEYS.has(key)) this.keys.add(key);
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
-    this.keys.delete(e.key.toLowerCase());
+    this.keys.delete(normalizeKey(e));
   };
 
   private onBlur = (): void => {
